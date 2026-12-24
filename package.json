@@ -1,0 +1,15 @@
+{
+  "name": "tradezella-pro",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "TradeZella Pro — AI Trading Journal, Analytics, Replay & Backtesting Platform (zero-dependency offline TypeScript + Node build)",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node server.js",
+    "dev": "node build.mjs && node server.js"
+  }
+}

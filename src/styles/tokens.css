@@ -1,0 +1,286 @@
+/* ==========================================================================
+   TradeZella Pro — Design System Tokens
+   Light-mode primary palette + refined slate dark-mode overrides
+   ========================================================================== */
+
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* Surfaces & Backgrounds */
+  --bg-app: #f6f7fb;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #f1f3f9;
+  --bg-hover: #f3f4f8;
+  --bg-active: #ebeefa;
+  --bg-input: #ffffff;
+  --bg-overlay: rgba(16, 18, 26, 0.45);
+  --bg-topbar: rgba(255, 255, 255, 0.88);
+  --bg-table-header: #f8f9fc;
+  --bg-table-row-hover: #f5f7fc;
+  --bg-table-row-selected: #f2f1ff;
+
+  /* Dual-Rail Sidebar (Always Dark Indigo/Slate) */
+  --bg-sidebar-rail: #10121a;
+  --bg-sidebar: #161822;
+  --bg-sidebar-hover: rgba(255, 255, 255, 0.07);
+  --bg-sidebar-active: rgba(91, 74, 246, 0.18);
+  --bg-sidebar-badge: rgba(255, 255, 255, 0.1);
+  --sidebar-border: rgba(255, 255, 255, 0.07);
+  --sidebar-text: #d1d5e4;
+  --sidebar-text-muted: #7c849d;
+  --sidebar-text-active: #ffffff;
+
+  /* Text Hierarchy */
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+  --text-subtle: #9ca3af;
+  --text-inverse: #ffffff;
+
+  /* Borders */
+  --border: #e5e7eb;
+  --border-subtle: #f0f2f5;
+  --border-strong: #d1d5db;
+  --border-focus: #5b4af6;
+
+  /* Brand Indigo / Violet */
+  --brand: #5b4af6;
+  --brand-hover: #4a39e2;
+  --brand-soft: #eef0ff;
+  --brand-border: #c7cbff;
+  --brand-text: #4338ca;
+  --brand-gradient: linear-gradient(135deg, #5b4af6 0%, #7c6fff 100%);
+
+  /* Semantic Trading Colors */
+  --profit: #10b981;
+  --profit-strong: #059669;
+  --profit-bg: #ecfdf5;
+  --profit-soft: rgba(16, 185, 129, 0.12);
+  --profit-border: #a7f3d0;
+
+  --loss: #ef4444;
+  --loss-strong: #dc2626;
+  --loss-bg: #fef2f2;
+  --loss-soft: rgba(239, 68, 68, 0.12);
+  --loss-border: #fecaca;
+
+  --warning: #f59e0b;
+  --warning-strong: #b45309;
+  --warning-bg: #fffbeb;
+  --warning-border: #fde68a;
+
+  --info: #3b82f6;
+  --info-strong: #1d4ed8;
+  --info-bg: #eff6ff;
+  --info-border: #bfdbfe;
+
+  /* Calendar & Heatmap Intensity */
+  --calendar-win-1: #eefbf5;
+  --calendar-win-2: #d6f5e6;
+  --calendar-win-3: #b7edd3;
+  --calendar-loss-1: #fef4f4;
+  --calendar-loss-2: #fee3e3;
+  --calendar-loss-3: #fccdcd;
+  --calendar-be: #f3f4f6;
+  --calendar-today-ring: #5b4af6;
+
+  --heatmap-0: #eef0f5;
+  --heatmap-1: #d7f3e6;
+  --heatmap-2: #8ee0bc;
+  --heatmap-3: #34c287;
+  --heatmap-4: #059669;
+
+  /* Chart Palette */
+  --chart-grid: #eceff4;
+  --chart-axis: #9ca3af;
+  --chart-brand: #5b4af6;
+  --chart-profit: #10b981;
+  --chart-loss: #ef4444;
+  --chart-amber: #f59e0b;
+  --chart-blue: #3b82f6;
+  --chart-violet: #8b5cf6;
+  --chart-cyan: #06b6d4;
+  --chart-pink: #ec4899;
+  --chart-slate: #64748b;
+
+  /* Shadows */
+  --shadow-xs: 0 1px 2px rgba(16, 24, 40, 0.04);
+  --shadow-sm: 0 1px 3px rgba(16, 24, 40, 0.06), 0 1px 2px rgba(16, 24, 40, 0.04);
+  --shadow-md: 0 4px 12px rgba(16, 24, 40, 0.07), 0 2px 4px rgba(16, 24, 40, 0.04);
+  --shadow-lg: 0 12px 28px rgba(16, 24, 40, 0.1), 0 4px 10px rgba(16, 24, 40, 0.05);
+  --shadow-modal: 0 24px 48px -12px rgba(16, 24, 40, 0.24);
+  --shadow-focus: 0 0 0 3px rgba(91, 74, 246, 0.2);
+
+  /* Radii */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-2xl: 20px;
+  --radius-full: 9999px;
+
+  /* Typography */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-display: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+
+  --text-2xs: 0.6875rem; /* 11px */
+  --text-xs: 0.75rem;    /* 12px */
+  --text-sm: 0.8125rem;  /* 13px */
+  --text-base: 0.875rem; /* 14px */
+  --text-md: 0.9375rem;  /* 15px */
+  --text-lg: 1.0625rem;  /* 17px */
+  --text-xl: 1.25rem;    /* 20px */
+  --text-2xl: 1.5rem;    /* 24px */
+  --text-3xl: 1.875rem;  /* 30px */
+
+  /* Spacing Scale */
+  --space-0: 0;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 28px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+
+  /* Layout Dimensions */
+  --rail-width: 60px;
+  --subnav-width: 220px;
+  --topbar-height: 60px;
+  --filterbar-height: 48px;
+
+  /* Z-Index Layers */
+  --z-base: 0;
+  --z-sticky: 20;
+  --z-topbar: 30;
+  --z-sidebar: 40;
+  --z-dropdown: 60;
+  --z-drawer: 80;
+  --z-modal: 100;
+  --z-toast: 120;
+  --z-tooltip: 140;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
+  --transition-base: 220ms var(--ease-out);
+  --transition-slow: 320ms var(--ease-out);
+
+  /* Scrollbars */
+  --scrollbar-thumb: #d1d5db;
+  --scrollbar-thumb-hover: #9ca3af;
+}
+
+/* ==========================================================================
+   Dark Mode — Refined Slate (aligned with DESIGN_SPEC.md §1.1, no neon glow)
+   ========================================================================== */
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg-app: #0d1017;
+  --bg-surface: #151923;
+  --bg-elevated: #1d2230;
+  --bg-subtle: #1d2230;
+  --bg-hover: #23293a;
+  --bg-active: #293044;
+  --bg-input: #11151f;
+  --bg-overlay: rgba(3, 5, 10, 0.72);
+  --bg-topbar: rgba(21, 25, 35, 0.9);
+  --bg-table-header: #181d29;
+  --bg-table-row-hover: #1b2130;
+  --bg-table-row-selected: rgba(91, 74, 246, 0.16);
+
+  /* Sidebar stays dark indigo/slate in both modes */
+  --bg-sidebar-rail: #0b0d13;
+  --bg-sidebar: #11141e;
+  --bg-sidebar-hover: rgba(255, 255, 255, 0.07);
+  --bg-sidebar-active: rgba(91, 74, 246, 0.22);
+  --bg-sidebar-badge: rgba(255, 255, 255, 0.09);
+  --sidebar-border: #1e2433;
+  --sidebar-text: #cbd5e1;
+  --sidebar-text-muted: #94a3b8;
+  --sidebar-text-active: #f9fafb;
+
+  /* Text Hierarchy */
+  --text-primary: #f3f4f6;
+  --text-secondary: #b5bdcb;
+  --text-muted: #8a94a6;
+  --text-subtle: #647084;
+  --text-inverse: #0d1017;
+
+  /* Crisp Neutral Borders */
+  --border: #262c3d;
+  --border-subtle: #1e2433;
+  --border-strong: #353d54;
+  --border-focus: #6f60ff;
+
+  /* Brand Indigo */
+  --brand: #6f60ff;
+  --brand-hover: #5b4af6;
+  --brand-soft: rgba(91, 74, 246, 0.16);
+  --brand-border: rgba(111, 96, 255, 0.34);
+  --brand-text: #a5b4fc;
+  --brand-gradient: linear-gradient(135deg, #5b4af6 0%, #7c3aed 100%);
+
+  /* Semantic Trading Colors */
+  --profit: #22c55e;
+  --profit-strong: #16a34a;
+  --profit-bg: rgba(16, 185, 129, 0.14);
+  --profit-soft: rgba(16, 185, 129, 0.16);
+  --profit-border: rgba(16, 185, 129, 0.32);
+
+  --loss: #f87171;
+  --loss-strong: #ef4444;
+  --loss-bg: rgba(239, 68, 68, 0.14);
+  --loss-soft: rgba(239, 68, 68, 0.16);
+  --loss-border: rgba(239, 68, 68, 0.32);
+
+  --warning: #fbbf24;
+  --warning-strong: #fbbf24;
+  --warning-bg: rgba(245, 158, 11, 0.14);
+  --warning-border: rgba(245, 158, 11, 0.32);
+
+  --info: #60a5fa;
+  --info-strong: #60a5fa;
+  --info-bg: rgba(59, 130, 246, 0.14);
+  --info-border: rgba(59, 130, 246, 0.32);
+
+  /* Calendar & Heatmap */
+  --calendar-win-1: rgba(16, 185, 129, 0.08);
+  --calendar-win-2: rgba(16, 185, 129, 0.16);
+  --calendar-win-3: rgba(16, 185, 129, 0.25);
+  --calendar-loss-1: rgba(239, 68, 68, 0.08);
+  --calendar-loss-2: rgba(239, 68, 68, 0.16);
+  --calendar-loss-3: rgba(239, 68, 68, 0.25);
+  --calendar-be: #1a202d;
+  --calendar-today-ring: #6d5ef7;
+
+  --heatmap-0: #1e2433;
+  --heatmap-1: rgba(16, 185, 129, 0.24);
+  --heatmap-2: rgba(16, 185, 129, 0.44);
+  --heatmap-3: rgba(16, 185, 129, 0.68);
+  --heatmap-4: #10b981;
+
+  /* Chart Palette */
+  --chart-grid: #212736;
+  --chart-axis: #64748b;
+
+  /* Restrained Shadows for Dark Mode */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.36);
+  --shadow-lg: 0 14px 32px rgba(0, 0, 0, 0.46);
+  --shadow-modal: 0 24px 56px -12px rgba(0, 0, 0, 0.65);
+  --shadow-focus: 0 0 0 3px rgba(109, 94, 247, 0.3);
+
+  --scrollbar-thumb: #2e3547;
+  --scrollbar-thumb-hover: #424b63;
+}
