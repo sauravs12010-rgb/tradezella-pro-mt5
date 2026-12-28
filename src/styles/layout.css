@@ -476,6 +476,19 @@
   background: var(--bg-surface);
 }
 
+.tz-settings-layout {
+  display: grid;
+  grid-template-columns: minmax(195px, 215px) minmax(0, 1fr);
+  gap: var(--space-4);
+  align-items: start;
+}
+
+@media (max-width: 860px) {
+  .tz-settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* ---------- Responsive Breakpoints ---------- */
 
 @media (max-width: 1280px) {
@@ -550,7 +563,7 @@
     bottom: 0;
     transform: translateX(-100%);
     transition: transform var(--transition-base);
-    z-index: calc(var(--z-drawer) + 1);
+    z-index: 91;
     box-shadow: var(--shadow-modal);
   }
 
@@ -570,7 +583,7 @@
     position: fixed;
     inset: 0;
     background: var(--bg-overlay);
-    z-index: var(--z-drawer);
+    z-index: 90;
     animation: tz-fade-in 150ms var(--ease-out);
   }
 

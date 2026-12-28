@@ -167,12 +167,28 @@ const MODULES: LearningModule[] = [
   },
 ];
 
+const VALID_MODULE_IDS = new Set(MODULES.map((m) => m.id));
+
+const MAX_ACCOUNT_SIZE = 100_000_000;
+const MAX_RISK_PCT = 100;
+const MAX_RISK_USD = 10_000_000;
+const MAX_PRICE = 10_000_000;
+const MAX_POINT_VALUE = 100_000;
+const MAX_PIP_VALUE = 10_000;
+const MAX_SIM_START = 100_000_000;
+const MAX_AVG_WIN_R = 20;
+const MAX_AVG_LOSS_R = 10;
+const MAX_MONTHLY_FACTOR = 10;
+const MAX_SIM_BALANCE = 1e12;
+
 function loadCompleted(): Set<string> {
   try {
     const raw = localStorage.getItem(PROGRESS_KEY);
     if (raw) {
-      const arr = JSON.parse(raw) as string[];
-      if (Array.isArray(arr)) return new Set(arr);
+      const arr = JSON.parse(raw) as unknown;
+      if (Array.isArray(arr)) {
+        return new Set(arr.filter((id): id is string => typeof id === 'string' && VALID_MODULE_IDS.has(id)));
+      }
     }
   } catch {
     // ignore
@@ -201,6 +217,7 @@ let calcEntry = 21420;
 let calcStop = 21395;
 let calcTarget = 21480;
 let calcPointValue = 20; // Futures $/pt or Forex $/pip per standard lot
+let calcPipSize = 0.0001; // Forex pip size (0.0001 standard, 0.01 JPY)
 
 /* Compounding Simulator State */
 let compStart = 50000;
@@ -212,6 +229,8 @@ let compTradesPerMonth = 32;
 let compScenario: 'conservative' | 'base' | 'optimistic' = 'base';
 
 export function renderResourcesPage(container: HTMLElement): () => void {
+  let disposed = false;
+  let activeModal: { close: () => void } | null = null;
   const completed = loadCompleted();
   const chartHandles: ChartHandle[] = [];
   const destroyCharts = () => {
@@ -219,16 +238,22 @@ export function renderResourcesPage(container: HTMLElement): () => void {
   };
 
   const rerender = () => {
+    if (disposed || !container.isConnected) return;
     destroyCharts();
     renderContent();
   };
 
   const openModuleModal = (mod: LearningModule) => {
+    if (disposed) return;
+    activeModal?.close();
     const isDone = completed.has(mod.id);
     const modal = mountModal({
       title: mod.title,
       subtitle: `${mod.category} · ${mod.duration} · ${mod.level}`,
       size: 'md',
+      onClose: () => {
+        if (activeModal === modal) activeModal = null;
+      },
       body: h(
         'div',
         { className: 'flex-col gap-4' },
@@ -252,6 +277,10 @@ export function renderResourcesPage(container: HTMLElement): () => void {
             type: 'button',
             className: clsx('tz-btn', isDone ? 'tz-btn-ghost' : 'tz-btn-primary'),
             onClick: () => {
+              if (disposed) {
+                modal.close();
+                return;
+              }
               if (completed.has(mod.id)) completed.delete(mod.id);
               else completed.add(mod.id);
               saveCompleted(completed);
@@ -265,14 +294,28 @@ export function renderResourcesPage(container: HTMLElement): () => void {
         ),
       ],
     });
+    activeModal = modal;
   };
 
   const renderCalculator = (): HTMLElement => {
-    const cur = getState().settings.currency;
-    const isShort = calcStop > calcEntry;
-    const stopDist = Math.abs(calcEntry - calcStop);
-    const tpDist = Math.abs(calcTarget - calcEntry);
-    const riskDollars = calcRiskMode === 'pct' ? (calcAccountSize * calcRiskPct) / 100 : calcRiskUsd;
+    const validPrices =
+      Number.isFinite(calcEntry) &&
+      Number.isFinite(calcStop) &&
+      Number.isFinite(calcTarget) &&
+      calcEntry > 0 &&
+      calcStop > 0 &&
+      calcTarget > 0;
+    const stopDist = validPrices ? Math.abs(calcEntry - calcStop) : 0;
+    const tpDist = validPrices ? Math.abs(calcTarget - calcEntry) : 0;
+    const isNeutralDir = !validPrices || stopDist === 0;
+    const isShort = !isNeutralDir && calcStop > calcEntry;
+    const riskDollars = Math.max(
+      0,
+      calcRiskMode === 'pct' ? (calcAccountSize * calcRiskPct) / 100 : calcRiskUsd,
+    );
+    const minStopDist = calcAsset === 'Stocks' ? 0.001 : calcAsset === 'Crypto' ? 1e-6 : 0;
+    const stopTooSmall =
+      validPrices && stopDist > 0 && minStopDist > 0 && stopDist < minStopDist;
 
     const unitLabel =
       calcAsset === 'Futures' ? 'Contracts' : calcAsset === 'Forex' ? 'Std Lots' : calcAsset === 'Crypto' ? 'Units' : 'Shares';
@@ -281,39 +324,58 @@ export function renderResourcesPage(container: HTMLElement): () => void {
     let riskPerUnit = 0;
     let distDisplay = '';
 
-    if (stopDist > 0) {
+    if (validPrices && stopDist > 0 && !stopTooSmall) {
       if (calcAsset === 'Futures') {
         riskPerUnit = stopDist * calcPointValue;
-        units = Math.floor(riskDollars / Math.max(0.01, riskPerUnit));
+        units = riskPerUnit > 0 ? Math.max(0, Math.floor(riskDollars / riskPerUnit)) : 0;
         distDisplay = `${formatNumber(stopDist, 2)} pts`;
       } else if (calcAsset === 'Forex') {
-        const pips = stopDist / 0.0001;
-        riskPerUnit = pips * 10; // $10/pip standard lot
-        units = Math.floor((riskDollars / Math.max(0.01, riskPerUnit)) * 100) / 100;
+        const pipSize = calcPipSize > 0 ? calcPipSize : 0.0001;
+        const pips = stopDist / pipSize;
+        riskPerUnit = pips * calcPointValue;
+        units = riskPerUnit > 0 ? Math.max(0, Math.floor((riskDollars / riskPerUnit) * 100) / 100) : 0;
         distDisplay = `${formatNumber(pips, 1)} pips`;
       } else if (calcAsset === 'Crypto') {
-        riskPerUnit = stopDist;
-        units = Math.floor((riskDollars / riskPerUnit) * 1000) / 1000;
-        distDisplay = `${formatCurrency(stopDist, 'USD')} (${formatPercent((stopDist / Math.max(0.0001, calcEntry)) * 100, 2)})`;
+        riskPerUnit = Math.max(1e-6, stopDist);
+        units = Math.max(0, Math.floor((riskDollars / riskPerUnit) * 1000) / 1000);
+        distDisplay = `${formatCurrency(stopDist, 'USD')} (${formatPercent((stopDist / calcEntry) * 100, 2)})`;
       } else {
-        riskPerUnit = stopDist;
-        units = Math.floor(riskDollars / riskPerUnit);
-        distDisplay = `${formatCurrency(stopDist, 'USD')} (${formatPercent((stopDist / Math.max(0.0001, calcEntry)) * 100, 2)})`;
+        riskPerUnit = Math.max(1e-4, stopDist);
+        units = Math.max(0, Math.floor(riskDollars / riskPerUnit));
+        distDisplay = `${formatCurrency(stopDist, 'USD')} (${formatPercent((stopDist / calcEntry) * 100, 2)})`;
       }
+      if (!Number.isFinite(units)) units = 0;
     }
 
-    const actualRisk = calcAsset === 'Forex' ? units * (stopDist / 0.0001) * 10 : units * riskPerUnit;
-    const rewardPerUnit = calcAsset === 'Forex' ? (tpDist / 0.0001) * 10 : calcAsset === 'Futures' ? tpDist * calcPointValue : tpDist;
-    const tpAligned = (isShort && calcTarget < calcEntry) || (!isShort && calcTarget > calcEntry);
-    const rrRatio = stopDist > 0 && tpAligned ? tpDist / stopDist : 0;
-    const potentialReward = tpAligned ? units * rewardPerUnit : 0;
+    const actualRisk = Math.max(
+      0,
+      calcAsset === 'Forex'
+        ? units * (stopDist / (calcPipSize > 0 ? calcPipSize : 0.0001)) * calcPointValue
+        : units * riskPerUnit,
+    );
+    const rewardPerUnit =
+      calcAsset === 'Forex'
+        ? (tpDist / (calcPipSize > 0 ? calcPipSize : 0.0001)) * calcPointValue
+        : calcAsset === 'Futures'
+          ? tpDist * calcPointValue
+          : tpDist;
+    const tpAligned = !isNeutralDir && ((isShort && calcTarget < calcEntry) || (!isShort && calcTarget > calcEntry));
+    const rrRatio = !isNeutralDir && !stopTooSmall && stopDist > 0 && tpAligned ? tpDist / stopDist : 0;
+    const potentialReward = tpAligned && !stopTooSmall ? Math.max(0, units * rewardPerUnit) : 0;
     const breakevenWr = rrRatio > 0 ? (1 / (1 + rrRatio)) * 100 : 100;
 
-    const totalBar = Math.max(1, actualRisk + potentialReward);
-    const lossBarPct = Math.round((actualRisk / totalBar) * 100);
-    const winBarPct = 100 - lossBarPct;
+    const totalBar = actualRisk + potentialReward;
+    const hasVisualBar = totalBar > 0 && Number.isFinite(totalBar);
+    const lossBarPct = hasVisualBar ? Math.round((actualRisk / totalBar) * 100) : 0;
+    const winBarPct = hasVisualBar ? 100 - lossBarPct : 0;
 
-    const numField = (label: string, val: number, step: string, onCommit: (n: number) => void) =>
+    const numField = (
+      label: string,
+      val: number,
+      step: string,
+      onCommit: (n: number) => void,
+      bounds?: { min?: number; max?: number },
+    ) =>
       h(
         'label',
         { className: 'tz-field' },
@@ -321,14 +383,24 @@ export function renderResourcesPage(container: HTMLElement): () => void {
         h('input', {
           type: 'number',
           step,
+          min: bounds?.min,
+          max: bounds?.max,
           className: 'tz-input num',
           value: String(val),
           onChange: (e: Event) => {
-            const parsed = Number((e.target as HTMLInputElement).value);
-            if (Number.isFinite(parsed)) {
-              onCommit(parsed);
-              rerender();
+            const input = e.target as HTMLInputElement;
+            const raw = input.value.trim();
+            if (raw === '') {
+              input.value = String(val);
+              return;
             }
+            const parsed = Number(raw);
+            if (!Number.isFinite(parsed)) {
+              input.value = String(val);
+              return;
+            }
+            onCommit(parsed);
+            rerender();
           },
         }),
       );
@@ -350,11 +422,22 @@ export function renderResourcesPage(container: HTMLElement): () => void {
               type: 'button',
               className: 'tz-btn tz-btn-ghost tz-btn-sm',
               onClick: () => {
-                const liveBal = getState().accounts.find((a) => !a.archived)?.balance;
-                if (liveBal) {
-                  calcAccountSize = Math.round(liveBal);
-                  toast(`Loaded balance ${formatCurrency(calcAccountSize, cur)}`, 'info');
+                const st = getState();
+                const selectedIds = st.filters.accountIds;
+                const relevantAccounts =
+                  selectedIds.length > 0
+                    ? st.accounts.filter((a) => selectedIds.includes(a.id))
+                    : st.accounts.filter((a) => !a.archived);
+                const liveBal = relevantAccounts.reduce(
+                  (sum, a) => sum + (typeof a.balance === 'number' && Number.isFinite(a.balance) ? a.balance : 0),
+                  0,
+                );
+                if (typeof liveBal === 'number' && Number.isFinite(liveBal) && liveBal > 0) {
+                  calcAccountSize = Math.min(MAX_ACCOUNT_SIZE, Math.max(100, Math.round(liveBal)));
+                  toast(`Loaded balance ${formatCurrency(calcAccountSize, 'USD')}`, 'info');
                   rerender();
+                } else {
+                  toast('No matching active account with a positive balance.', 'warning');
                 }
               },
             },
@@ -388,6 +471,8 @@ export function renderResourcesPage(container: HTMLElement): () => void {
                       calcEntry = 1.0485;
                       calcStop = 1.0465;
                       calcTarget = 1.0535;
+                      calcPipSize = 0.0001;
+                      calcPointValue = 10;
                     } else {
                       calcEntry = 98500;
                       calcStop = 97200;
@@ -423,11 +508,54 @@ export function renderResourcesPage(container: HTMLElement): () => void {
                   ),
                 ),
               )
-            : null,
+            : calcAsset === 'Forex'
+              ? h(
+                  'div',
+                  { className: 'flex items-center gap-1 flex-wrap' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: clsx('tz-chip', calcPipSize === 0.0001 && 'tz-chip-active'),
+                      style: { height: '24px', fontSize: '11px' },
+                      onClick: () => {
+                        calcPipSize = 0.0001;
+                        calcEntry = 1.0485;
+                        calcStop = 1.0465;
+                        calcTarget = 1.0535;
+                        rerender();
+                      },
+                    },
+                    'Standard (0.0001)',
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: clsx('tz-chip', calcPipSize === 0.01 && 'tz-chip-active'),
+                      style: { height: '24px', fontSize: '11px' },
+                      onClick: () => {
+                        calcPipSize = 0.01;
+                        calcEntry = 156.5;
+                        calcStop = 156.2;
+                        calcTarget = 157.25;
+                        rerender();
+                      },
+                    },
+                    'JPY Pair (0.01)',
+                  ),
+                )
+              : null,
           h(
             'div',
             { className: 'grid grid-cols-2 gap-3' },
-            numField('Account Size ($)', calcAccountSize, '500', (n) => (calcAccountSize = Math.max(100, n))),
+            numField(
+              'Account Size ($)',
+              calcAccountSize,
+              '500',
+              (n) => (calcAccountSize = Math.min(MAX_ACCOUNT_SIZE, Math.max(100, n))),
+              { min: 100, max: MAX_ACCOUNT_SIZE },
+            ),
             h(
               'div',
               { className: 'tz-field' },
@@ -453,20 +581,38 @@ export function renderResourcesPage(container: HTMLElement): () => void {
                 ? h('input', {
                     type: 'number',
                     step: '0.1',
+                    min: 0.05,
+                    max: MAX_RISK_PCT,
                     className: 'tz-input num',
                     value: String(calcRiskPct),
                     onChange: (e: Event) => {
-                      calcRiskPct = Math.max(0.05, Number((e.target as HTMLInputElement).value) || 0.5);
+                      const input = e.target as HTMLInputElement;
+                      const raw = input.value.trim();
+                      const parsed = Number(raw);
+                      if (raw === '' || !Number.isFinite(parsed)) {
+                        input.value = String(calcRiskPct);
+                        return;
+                      }
+                      calcRiskPct = Math.min(MAX_RISK_PCT, Math.max(0.05, parsed));
                       rerender();
                     },
                   })
                 : h('input', {
                     type: 'number',
                     step: '50',
+                    min: 1,
+                    max: MAX_RISK_USD,
                     className: 'tz-input num',
                     value: String(calcRiskUsd),
                     onChange: (e: Event) => {
-                      calcRiskUsd = Math.max(10, Number((e.target as HTMLInputElement).value) || 100);
+                      const input = e.target as HTMLInputElement;
+                      const raw = input.value.trim();
+                      const parsed = Number(raw);
+                      if (raw === '' || !Number.isFinite(parsed)) {
+                        input.value = String(calcRiskUsd);
+                        return;
+                      }
+                      calcRiskUsd = Math.min(MAX_RISK_USD, Math.max(1, parsed));
                       rerender();
                     },
                   }),
@@ -475,18 +621,54 @@ export function renderResourcesPage(container: HTMLElement): () => void {
           h(
             'div',
             { className: 'grid grid-cols-3 gap-2' },
-            numField('Entry Price', calcEntry, calcAsset === 'Forex' ? '0.0001' : '0.25', (n) => (calcEntry = n)),
-            numField('Stop Loss', calcStop, calcAsset === 'Forex' ? '0.0001' : '0.25', (n) => (calcStop = n)),
-            numField('Take Profit', calcTarget, calcAsset === 'Forex' ? '0.0001' : '0.25', (n) => (calcTarget = n)),
+            numField(
+              'Entry Price',
+              calcEntry,
+              calcAsset === 'Forex' ? String(calcPipSize) : '0.25',
+              (n) => (calcEntry = Math.min(MAX_PRICE, Math.max(0.00001, n))),
+              { min: 0.00001, max: MAX_PRICE },
+            ),
+            numField(
+              'Stop Loss',
+              calcStop,
+              calcAsset === 'Forex' ? String(calcPipSize) : '0.25',
+              (n) => (calcStop = Math.min(MAX_PRICE, Math.max(0.00001, n))),
+              { min: 0.00001, max: MAX_PRICE },
+            ),
+            numField(
+              'Take Profit',
+              calcTarget,
+              calcAsset === 'Forex' ? String(calcPipSize) : '0.25',
+              (n) => (calcTarget = Math.min(MAX_PRICE, Math.max(0.00001, n))),
+              { min: 0.00001, max: MAX_PRICE },
+            ),
           ),
           calcAsset === 'Futures'
-            ? numField('Point Value ($ per 1.0 pt)', calcPointValue, '1', (n) => (calcPointValue = Math.max(0.5, n)))
-            : null,
-          stopDist === 0
-            ? h('div', { className: 'tz-alert tz-alert-danger text-xs' }, 'Stop Loss cannot equal Entry Price.')
-            : !tpAligned
-              ? h('div', { className: 'tz-alert tz-alert-warn text-xs' }, `Detected ${isShort ? 'SHORT' : 'LONG'} direction from SL — place Take Profit ${isShort ? 'below' : 'above'} entry.`)
+            ? numField(
+                'Point Value ($ per 1.0 pt)',
+                calcPointValue,
+                '1',
+                (n) => (calcPointValue = Math.min(MAX_POINT_VALUE, Math.max(0.5, n))),
+                { min: 0.5, max: MAX_POINT_VALUE },
+              )
+            : calcAsset === 'Forex'
+              ? numField(
+                  `Pip Value ($ / pip per std lot · pip=${calcPipSize})`,
+                  calcPointValue,
+                  '0.5',
+                  (n) => (calcPointValue = Math.min(MAX_PIP_VALUE, Math.max(0.01, n))),
+                  { min: 0.01, max: MAX_PIP_VALUE },
+                )
               : null,
+          !validPrices
+            ? h('div', { className: 'tz-alert tz-alert-danger text-xs' }, 'Entry, Stop Loss, and Take Profit must all be greater than 0.')
+            : stopDist === 0
+              ? h('div', { className: 'tz-alert tz-alert-danger text-xs' }, 'Stop Loss cannot equal Entry Price.')
+              : stopTooSmall
+                ? h('div', { className: 'tz-alert tz-alert-warn text-xs' }, `Stop distance is too small (minimum ${minStopDist} for ${calcAsset}) to calculate a reliable size.`)
+                : !tpAligned
+                  ? h('div', { className: 'tz-alert tz-alert-warn text-xs' }, `Detected ${isShort ? 'SHORT' : 'LONG'} direction from SL — place Take Profit ${isShort ? 'below' : 'above'} entry.`)
+                  : null,
         ),
       ),
 
@@ -498,7 +680,11 @@ export function renderResourcesPage(container: HTMLElement): () => void {
           'div',
           { className: 'tz-card-header' },
           h('span', { className: 'tz-card-title' }, icon('target', 16), 'Calculated Sizing & Risk-Reward'),
-          h('span', { className: isShort ? 'tz-pill-short' : 'tz-pill-long' }, isShort ? '▼ SHORT' : '▲ LONG'),
+          h(
+            'span',
+            { className: isNeutralDir ? 'tz-badge tz-badge-neutral' : isShort ? 'tz-pill-short' : 'tz-pill-long' },
+            isNeutralDir ? '— FLAT' : isShort ? '▼ SHORT' : '▲ LONG',
+          ),
         ),
         h(
           'div',
@@ -525,14 +711,14 @@ export function renderResourcesPage(container: HTMLElement): () => void {
               'div',
               { style: { padding: '12px', borderRadius: 'var(--radius-md)', background: 'var(--loss-bg)', border: '1px solid var(--loss-border)' } },
               h('div', { className: 'text-2xs uppercase font-bold text-loss' }, 'Actual Dollar Risk'),
-              h('div', { className: 'text-xl font-bold num text-loss', style: { marginTop: '2px' } }, formatCurrency(-actualRisk, cur, { signed: true })),
+              h('div', { className: 'text-xl font-bold num text-loss', style: { marginTop: '2px' } }, formatCurrency(-actualRisk, 'USD', { signed: true })),
               h('div', { className: 'text-2xs text-secondary num' }, `${formatPercent((actualRisk / Math.max(1, calcAccountSize)) * 100, 2)} of equity`),
             ),
             h(
               'div',
               { style: { padding: '12px', borderRadius: 'var(--radius-md)', background: 'var(--profit-bg)', border: '1px solid var(--profit-border)' } },
               h('div', { className: 'text-2xs uppercase font-bold text-profit' }, 'Potential Reward'),
-              h('div', { className: 'text-xl font-bold num text-profit', style: { marginTop: '2px' } }, formatCurrency(potentialReward, cur, { signed: true })),
+              h('div', { className: 'text-xl font-bold num text-profit', style: { marginTop: '2px' } }, formatCurrency(potentialReward, 'USD', { signed: true })),
               h('div', { className: 'text-2xs text-secondary num' }, `+${formatPercent((potentialReward / Math.max(1, calcAccountSize)) * 100, 2)} of equity`),
             ),
           ),
@@ -556,14 +742,24 @@ export function renderResourcesPage(container: HTMLElement): () => void {
           h(
             'div',
             { className: 'flex-col gap-1' },
-            h('div', { className: 'flex items-center justify-between text-xs font-semibold' }, h('span', { className: 'text-loss' }, `SL ${calcStop} (-1.0R)`), h('span', { className: 'text-profit' }, `TP ${calcTarget} (+${rrRatio.toFixed(2)}R)`)),
             h(
               'div',
-              { style: { display: 'flex', height: '12px', borderRadius: 'var(--radius-full)', overflow: 'hidden', border: '1px solid var(--border)' } },
-              h('div', { style: { width: `${lossBarPct}%`, background: 'var(--loss)', transition: 'width 180ms ease' } }),
-              h('div', { style: { width: '3px', background: 'var(--text-primary)' } }),
-              h('div', { style: { width: `${winBarPct}%`, background: 'var(--profit)', transition: 'width 180ms ease' } }),
+              { className: 'flex items-center justify-between text-xs font-semibold' },
+              h('span', { className: isNeutralDir ? 'text-muted' : 'text-loss' }, `SL ${calcStop} (${isNeutralDir ? '—' : '-1.0R'})`),
+              h('span', { className: isNeutralDir || !tpAligned ? 'text-muted' : 'text-profit' }, `TP ${calcTarget} (${isNeutralDir || !tpAligned ? '—' : `+${rrRatio.toFixed(2)}R`})`),
             ),
+            hasVisualBar
+              ? h(
+                  'div',
+                  { style: { display: 'flex', height: '12px', borderRadius: 'var(--radius-full)', overflow: 'hidden', border: '1px solid var(--border)' } },
+                  h('div', { style: { width: `${lossBarPct}%`, background: 'var(--loss)', transition: 'width 180ms ease' } }),
+                  h('div', { style: { width: '3px', background: 'var(--text-primary)' } }),
+                  h('div', { style: { width: `${winBarPct}%`, background: 'var(--profit)', transition: 'width 180ms ease' } }),
+                )
+              : h(
+                  'div',
+                  { style: { height: '12px', borderRadius: 'var(--radius-full)', background: 'var(--bg-subtle)', border: '1px solid var(--border)' } },
+                ),
           ),
         ),
       ),
@@ -571,13 +767,20 @@ export function renderResourcesPage(container: HTMLElement): () => void {
   };
 
   const renderCompounding = (): HTMLElement => {
-    const cur = getState().settings.currency;
     const wrShift = compScenario === 'conservative' ? -5 : compScenario === 'optimistic' ? 5 : 0;
     const effectiveWr = Math.max(10, Math.min(90, compWinRate + wrShift));
     const pWin = effectiveWr / 100;
     const expectancyR = pWin * compAvgWinR - (1 - pWin) * compAvgLossR;
-    const estMonthlyReturnPct = expectancyR * compRiskPct * compTradesPerMonth;
-    const monthlyFactor = Math.max(0.25, 1 + estMonthlyReturnPct / 100);
+
+    const winMult = Math.max(0.01, 1 + (compAvgWinR * compRiskPct) / 100);
+    const lossMult = Math.max(0.01, 1 - (compAvgLossR * compRiskPct) / 100);
+    const geoLogPerTrade = pWin * Math.log(winMult) + (1 - pWin) * Math.log(lossMult);
+    const rawMonthlyFactor = Math.exp(geoLogPerTrade * compTradesPerMonth);
+    const monthlyFactor = Number.isFinite(rawMonthlyFactor)
+      ? Math.min(MAX_MONTHLY_FACTOR, Math.max(0.25, rawMonthlyFactor))
+      : MAX_MONTHLY_FACTOR;
+    const estMonthlyReturnPct = (monthlyFactor - 1) * 100;
+
     const grossW = pWin * compAvgWinR;
     const grossL = (1 - pWin) * compAvgLossR;
     const pfEst = grossL > 0 ? grossW / grossL : 99;
@@ -585,10 +788,11 @@ export function renderResourcesPage(container: HTMLElement): () => void {
     const months: { month: number; balance: number; monthlyGain: number; cumPct: number }[] = [];
     let running = compStart;
     for (let m = 1; m <= 12; m += 1) {
-      const next = running * monthlyFactor;
+      const next = Math.min(MAX_SIM_BALANCE, running * monthlyFactor);
+      const roundedNext = Math.round(next);
       months.push({
         month: m,
-        balance: Math.round(next),
+        balance: roundedNext,
         monthlyGain: Math.round(next - running),
         cumPct: ((next - compStart) / Math.max(1, compStart)) * 100,
       });
@@ -600,14 +804,14 @@ export function renderResourcesPage(container: HTMLElement): () => void {
     const chartBox = h('div', { style: { width: '100%', minHeight: '240px' } });
 
     requestAnimationFrame(() => {
-      if (!chartBox.isConnected) return;
+      if (disposed || !chartBox.isConnected) return;
       const pts: AreaPoint[] = [
         { label: 'Now', value: compStart, tooltipLines: ['Starting Equity'] },
         ...months.map((m) => ({
           label: `M${m.month}`,
           value: m.balance,
           tooltipLines: [
-            `Monthly Gain: ${formatCurrency(m.monthlyGain, cur, { signed: true })}`,
+            `Monthly Gain: ${formatCurrency(m.monthlyGain, 'USD', { signed: true })}`,
             `Cumulative: ${formatPercent(m.cumPct, 1, true)}`,
           ],
         })),
@@ -615,15 +819,21 @@ export function renderResourcesPage(container: HTMLElement): () => void {
       chartHandles.push(
         renderAreaChart(chartBox, pts, {
           height: 250,
-          valueFormatter: (v) => formatCurrency(v, cur),
-          yTickFormatter: (v) => formatCurrency(v, cur, { compact: true }),
+          valueFormatter: (v) => formatCurrency(v, 'USD'),
+          yTickFormatter: (v) => formatCurrency(v, 'USD', { compact: true }),
           strokeColor: totalGain >= 0 ? 'var(--brand)' : 'var(--loss)',
           showZeroLine: false,
         }),
       );
     });
 
-    const inputRow = (label: string, val: number, step: string, onChange: (n: number) => void) =>
+    const inputRow = (
+      label: string,
+      val: number,
+      step: string,
+      onChange: (n: number) => void,
+      bounds?: { min?: number; max?: number },
+    ) =>
       h(
         'label',
         { className: 'tz-field' },
@@ -631,14 +841,24 @@ export function renderResourcesPage(container: HTMLElement): () => void {
         h('input', {
           type: 'number',
           step,
+          min: bounds?.min,
+          max: bounds?.max,
           className: 'tz-input num',
           value: String(val),
           onChange: (e: Event) => {
-            const parsed = Number((e.target as HTMLInputElement).value);
-            if (Number.isFinite(parsed)) {
-              onChange(parsed);
-              rerender();
+            const input = e.target as HTMLInputElement;
+            const raw = input.value.trim();
+            if (raw === '') {
+              input.value = String(val);
+              return;
             }
+            const parsed = Number(raw);
+            if (!Number.isFinite(parsed)) {
+              input.value = String(val);
+              return;
+            }
+            onChange(parsed);
+            rerender();
           },
         }),
       );
@@ -667,16 +887,36 @@ export function renderResourcesPage(container: HTMLElement): () => void {
                 type: 'button',
                 className: 'tz-btn tz-btn-secondary tz-btn-sm',
                 onClick: () => {
-                  const m = computeDashboardMetrics(getFilteredTrades(false), 100000);
+                  const closedTrades = getFilteredTrades(false);
+                  const m = computeDashboardMetrics(closedTrades, 100000);
                   if (m.totalTrades === 0) {
                     toast('No closed trades to sync from.', 'warning');
                     return;
                   }
-                  compWinRate = Math.max(20, Math.min(85, Math.round(m.winRate)));
-                  compAvgWinR = Math.max(0.5, Math.round(Math.max(0.5, m.avgWinLossRatio) * 10) / 10);
+                  const decisiveCount = m.winningTrades + m.losingTrades;
+                  const baseWinRate = decisiveCount > 0 && Number.isFinite(m.winRateExclBE) ? m.winRateExclBE : m.winRate;
+                  compWinRate = Math.max(10, Math.min(90, Math.round(baseWinRate)));
+                  if (m.losingTrades > 0 && Number.isFinite(m.avgWinLossRatio) && m.avgWinLossRatio > 0) {
+                    compAvgWinR = Math.max(0.2, Math.min(MAX_AVG_WIN_R, Math.round(m.avgWinLossRatio * 10) / 10));
+                  }
                   compAvgLossR = 1.0;
-                  compTradesPerMonth = Math.max(4, Math.min(200, Math.round((m.totalTrades / Math.max(1, m.totalTradingDays)) * 20)));
-                  toast('Synced compounding inputs from your live journal metrics!', 'success');
+
+                  const timestamps = closedTrades
+                    .map((t) => Date.parse(t.closeTime ?? t.openTime))
+                    .filter((ts) => Number.isFinite(ts));
+                  const spanDays =
+                    timestamps.length >= 2
+                      ? Math.max(7, (Math.max(...timestamps) - Math.min(...timestamps)) / 86_400_000)
+                      : 30;
+                  const estTradesPerMonth = (closedTrades.length / spanDays) * 30;
+                  compTradesPerMonth = Math.max(1, Math.min(300, Math.round(estTradesPerMonth)));
+
+                  toast(
+                    m.losingTrades === 0
+                      ? 'Synced win rate & frequency (kept Avg Win R since there are no losing trades yet).'
+                      : 'Synced compounding inputs from your live journal metrics!',
+                    'success',
+                  );
                   rerender();
                 },
               },
@@ -709,12 +949,48 @@ export function renderResourcesPage(container: HTMLElement): () => void {
           h(
             'div',
             { className: 'grid gap-3', style: { gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))' } },
-            inputRow('Starting Balance ($)', compStart, '1000', (n) => (compStart = Math.max(500, n))),
-            inputRow('Win Rate (%)', compWinRate, '1', (n) => (compWinRate = Math.max(10, Math.min(90, n)))),
-            inputRow('Avg Win (R)', compAvgWinR, '0.1', (n) => (compAvgWinR = Math.max(0.2, n))),
-            inputRow('Avg Loss (R)', compAvgLossR, '0.1', (n) => (compAvgLossR = Math.max(0.1, n))),
-            inputRow('Risk / Trade (%)', compRiskPct, '0.1', (n) => (compRiskPct = Math.max(0.1, Math.min(5, n)))),
-            inputRow('Trades / Month', compTradesPerMonth, '1', (n) => (compTradesPerMonth = Math.max(1, Math.min(300, n)))),
+            inputRow(
+              'Starting Balance ($)',
+              compStart,
+              '1000',
+              (n) => (compStart = Math.min(MAX_SIM_START, Math.max(500, n))),
+              { min: 500, max: MAX_SIM_START },
+            ),
+            inputRow(
+              'Win Rate (%)',
+              compWinRate,
+              '1',
+              (n) => (compWinRate = Math.max(10, Math.min(90, n))),
+              { min: 10, max: 90 },
+            ),
+            inputRow(
+              'Avg Win (R)',
+              compAvgWinR,
+              '0.1',
+              (n) => (compAvgWinR = Math.min(MAX_AVG_WIN_R, Math.max(0.2, n))),
+              { min: 0.2, max: MAX_AVG_WIN_R },
+            ),
+            inputRow(
+              'Avg Loss (R)',
+              compAvgLossR,
+              '0.1',
+              (n) => (compAvgLossR = Math.min(MAX_AVG_LOSS_R, Math.max(0.1, n))),
+              { min: 0.1, max: MAX_AVG_LOSS_R },
+            ),
+            inputRow(
+              'Risk / Trade (%)',
+              compRiskPct,
+              '0.1',
+              (n) => (compRiskPct = Math.max(0.1, Math.min(5, n))),
+              { min: 0.1, max: 5 },
+            ),
+            inputRow(
+              'Trades / Month',
+              compTradesPerMonth,
+              '1',
+              (n) => (compTradesPerMonth = Math.max(1, Math.min(300, n))),
+              { min: 1, max: 300 },
+            ),
           ),
           h(
             'div',
@@ -722,8 +998,8 @@ export function renderResourcesPage(container: HTMLElement): () => void {
             h('div', { className: 'tz-kpi-card' }, h('span', { className: 'tz-kpi-label' }, 'Expectancy'), h('span', { className: clsx('tz-kpi-value', expectancyR >= 0 ? 'text-profit' : 'text-loss') }, formatR(expectancyR))),
             h('div', { className: 'tz-kpi-card' }, h('span', { className: 'tz-kpi-label' }, 'Profit Factor Est.'), h('span', { className: 'tz-kpi-value' }, pfEst >= 99 ? '∞' : pfEst.toFixed(2))),
             h('div', { className: 'tz-kpi-card' }, h('span', { className: 'tz-kpi-label' }, 'Monthly Return'), h('span', { className: clsx('tz-kpi-value', estMonthlyReturnPct >= 0 ? 'text-profit' : 'text-loss') }, formatPercent(estMonthlyReturnPct, 1, true))),
-            h('div', { className: 'tz-kpi-card' }, h('span', { className: 'tz-kpi-label' }, '12-Mo Balance'), h('span', { className: 'tz-kpi-value text-brand' }, formatCurrency(finalBalance, cur, { compact: true }))),
-            h('div', { className: 'tz-kpi-card' }, h('span', { className: 'tz-kpi-label' }, 'Projected Net Gain'), h('span', { className: clsx('tz-kpi-value', totalGain >= 0 ? 'text-profit' : 'text-loss') }, formatCurrency(totalGain, cur, { compact: true, signed: true }))),
+            h('div', { className: 'tz-kpi-card' }, h('span', { className: 'tz-kpi-label' }, '12-Mo Balance'), h('span', { className: 'tz-kpi-value text-brand' }, formatCurrency(finalBalance, 'USD', { compact: true }))),
+            h('div', { className: 'tz-kpi-card' }, h('span', { className: 'tz-kpi-label' }, 'Projected Net Gain'), h('span', { className: clsx('tz-kpi-value', totalGain >= 0 ? 'text-profit' : 'text-loss') }, formatCurrency(totalGain, 'USD', { compact: true, signed: true }))),
           ),
           chartBox,
         ),
@@ -745,9 +1021,9 @@ export function renderResourcesPage(container: HTMLElement): () => void {
                 null,
                 h('td', { className: 'font-semibold' }, `Month ${m.month}`),
                 h('td', { className: 'text-right num text-muted' }, String(compTradesPerMonth)),
-                h('td', { className: clsx('text-right num font-semibold', m.monthlyGain >= 0 ? 'text-profit' : 'text-loss') }, formatCurrency(m.monthlyGain, cur, { signed: true })),
+                h('td', { className: clsx('text-right num font-semibold', m.monthlyGain >= 0 ? 'text-profit' : 'text-loss') }, formatCurrency(m.monthlyGain, 'USD', { signed: true })),
                 h('td', { className: clsx('text-right num', m.cumPct >= 0 ? 'text-profit' : 'text-loss') }, formatPercent(m.cumPct, 1, true)),
-                h('td', { className: 'text-right num font-bold' }, formatCurrency(m.balance, cur)),
+                h('td', { className: 'text-right num font-bold' }, formatCurrency(m.balance, 'USD')),
               ),
             ),
           ),
@@ -844,6 +1120,7 @@ export function renderResourcesPage(container: HTMLElement): () => void {
   };
 
   const renderContent = () => {
+    if (disposed || !container.isConnected) return;
     container.innerHTML = '';
     const page = h(
       'div',
@@ -895,5 +1172,10 @@ export function renderResourcesPage(container: HTMLElement): () => void {
   };
 
   renderContent();
-  return destroyCharts;
+  return () => {
+    disposed = true;
+    destroyCharts();
+    activeModal?.close();
+    activeModal = null;
+  };
 }

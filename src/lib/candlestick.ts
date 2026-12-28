@@ -322,18 +322,61 @@ function calcSMA(bars: Bar[], period: number): (number | null)[] {
   return out;
 }
 
+const ET_FORMATTER: Intl.DateTimeFormat | null = (() => {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return null;
+  }
+})();
+
+function getETParts(unix: number): { year: string; mon: string; day: string; hh: string; mm: string; dayKey: string } {
+  const fmt = ET_FORMATTER;
+  if (fmt) {
+    const parts = fmt.formatToParts(new Date(unix * 1000));
+    let year = '';
+    let mon = '';
+    let day = '';
+    let hh = '00';
+    let mm = '00';
+    for (const p of parts) {
+      if (p.type === 'year') year = p.value;
+      else if (p.type === 'month') mon = p.value;
+      else if (p.type === 'day') day = p.value;
+      else if (p.type === 'hour') hh = p.value === '24' ? '00' : p.value.padStart(2, '0');
+      else if (p.type === 'minute') mm = p.value.padStart(2, '0');
+    }
+    return { year, mon, day, hh, mm, dayKey: `${year}-${mon}-${day}` };
+  }
+  const et = new Date((unix - 5 * 3600) * 1000);
+  const year = String(et.getUTCFullYear());
+  const mon = MONTHS_SHORT[et.getUTCMonth()];
+  const day = String(et.getUTCDate());
+  const hh = String(et.getUTCHours()).padStart(2, '0');
+  const mm = String(et.getUTCMinutes()).padStart(2, '0');
+  return { year, mon, day, hh, mm, dayKey: `${year}-${mon}-${day}` };
+}
+
 function calcVWAP(bars: Bar[]): (number | null)[] {
   const out: (number | null)[] = new Array(bars.length).fill(null);
   let cumPV = 0;
   let cumVol = 0;
-  let lastDay = -1;
+  let lastDayKey = '';
   for (let i = 0; i < bars.length; i += 1) {
     const b = bars[i];
-    const day = Math.floor(b.time / 86400);
-    if (day !== lastDay) {
+    const dayKey = getETParts(b.time).dayKey;
+    if (dayKey !== lastDayKey) {
       cumPV = 0;
       cumVol = 0;
-      lastDay = day;
+      lastDayKey = dayKey;
     }
     const tp = (b.high + b.low + b.close) / 3;
     cumPV += tp * b.volume;
@@ -377,7 +420,7 @@ function calcRSI(bars: Bar[], period = 14): (number | null)[] {
   }
   let avgGain = gainSum / period;
   let avgLoss = lossSum / period;
-  out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  out[period] = avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : 100 - 100 / (1 + avgGain / avgLoss);
 
   for (let i = period + 1; i < bars.length; i += 1) {
     const diff = bars[i].close - bars[i - 1].close;
@@ -385,7 +428,7 @@ function calcRSI(bars: Bar[], period = 14): (number | null)[] {
     const loss = diff < 0 ? -diff : 0;
     avgGain = (avgGain * (period - 1) + gain) / period;
     avgLoss = (avgLoss * (period - 1) + loss) / period;
-    out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+    out[i] = avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : 100 - 100 / (1 + avgGain / avgLoss);
   }
   return out;
 }
@@ -599,10 +642,13 @@ export class CandlestickChart {
   private draftDrawing: ChartDrawing | null = null;
   private isDraggingDraft = false;
   private textInputEl: HTMLInputElement | null = null;
+  private textInputFocusTimer: ReturnType<typeof setTimeout> | null = null;
+  private textInputBlurHandler: (() => void) | null = null;
 
   // Pointer & pan state
   private pointerX: number | null = null;
   private pointerY: number | null = null;
+  private crosshairActive = false;
   private isPanning = false;
   private isScalingY = false;
   private dragStartX = 0;
@@ -704,6 +750,13 @@ export class CandlestickChart {
         attributes: true,
         attributeFilter: ['data-theme'],
       });
+      const themed = this.container.closest('[data-theme]');
+      if (themed && themed !== document.documentElement) {
+        this.themeObserver.observe(themed, {
+          attributes: true,
+          attributeFilter: ['data-theme'],
+        });
+      }
     }
 
     this.resize();
@@ -720,7 +773,14 @@ export class CandlestickChart {
   public setBars(bars: Bar[]): void {
     const prevLen = this.allBars.length;
     this.allBars = (bars ?? [])
-      .filter((b) => Number.isFinite(b.time) && Number.isFinite(b.close))
+      .filter(
+        (b) =>
+          Number.isFinite(b.time) &&
+          Number.isFinite(b.open) &&
+          Number.isFinite(b.high) &&
+          Number.isFinite(b.low) &&
+          Number.isFinite(b.close),
+      )
       .map((b) => ({
         time: b.time,
         open: b.open,
@@ -752,6 +812,8 @@ export class CandlestickChart {
       this.decimals = samplePrice < 2 ? 5 : samplePrice < 20 ? 4 : samplePrice < 500 ? 2 : 2;
     }
 
+    this.computeLayout();
+
     const eff = this.getVisibleBars();
     if (prevLen === 0 || this.viewEndIndex <= 0 || this.viewEndIndex > eff.length + 60) {
       this.resetView();
@@ -771,7 +833,10 @@ export class CandlestickChart {
     if (count === null || !Number.isFinite(count)) {
       this.visibleCount = null;
     } else {
-      this.visibleCount = Math.max(1, Math.min(this.allBars.length, Math.round(count)));
+      this.visibleCount =
+        this.allBars.length === 0
+          ? 0
+          : Math.max(1, Math.min(this.allBars.length, Math.round(count)));
     }
 
     const nextEffLen = this.getEffectiveLength();
@@ -786,7 +851,9 @@ export class CandlestickChart {
    * Sets Buy/Sell execution arrow markers pinned to timestamps/prices.
    */
   public setMarkers(markers: ChartMarker[]): void {
-    this.markers = (markers ?? []).map((m) => ({ ...m }));
+    this.markers = (markers ?? [])
+      .filter((m) => Number.isFinite(m.time))
+      .map((m) => ({ ...m }));
     this.scheduleRender();
   }
 
@@ -901,6 +968,7 @@ export class CandlestickChart {
     this.options.symbol = symbol;
     if (timeframe !== undefined) this.options.timeframe = timeframe;
     if (decimals !== undefined) this.decimals = decimals;
+    this.computeLayout();
     this.scheduleRender();
   }
 
@@ -983,14 +1051,21 @@ export class CandlestickChart {
   private resize(): void {
     if (this.destroyed) return;
     const rect = this.container.getBoundingClientRect();
-    const w = Math.max(160, Math.round(rect.width || this.container.clientWidth || 640));
-    const h = Math.max(160, Math.round(rect.height || this.container.clientHeight || 400));
+    const rawW = rect.width || this.container.clientWidth;
+    const rawH = rect.height || this.container.clientHeight;
+    if (rawW <= 0 || rawH <= 0) {
+      this.canvas.style.width = '100%';
+      this.canvas.style.height = '100%';
+      return;
+    }
+    const w = Math.max(160, Math.round(rawW));
+    const h = Math.max(160, Math.round(rawH));
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
 
     this.canvas.width = Math.round(w * dpr);
     this.canvas.height = Math.round(h * dpr);
-    this.canvas.style.width = `${w}px`;
-    this.canvas.style.height = `${h}px`;
+    this.canvas.style.width = '100%';
+    this.canvas.style.height = '100%';
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     this.layout.width = w;
@@ -1007,8 +1082,12 @@ export class CandlestickChart {
     const axisWidth = clamp(Math.round(priceStrLen * 7.6 + 22), 68, 96);
     const timeAxisHeight = 26;
     const bodyHeight = Math.max(100, h - timeAxisHeight);
-    const rsiHeight = this.indicators.rsi ? Math.max(76, Math.round(bodyHeight * 0.21)) : 0;
-    const priceHeight = Math.max(60, bodyHeight - rsiHeight);
+    const minPriceHeight = 60;
+    const maxRsiHeight = Math.max(0, bodyHeight - minPriceHeight);
+    const rsiHeight = this.indicators.rsi
+      ? Math.min(maxRsiHeight, Math.max(76, Math.round(bodyHeight * 0.21)))
+      : 0;
+    const priceHeight = Math.max(minPriceHeight, bodyHeight - rsiHeight);
 
     this.layout = {
       width: w,
@@ -1047,6 +1126,7 @@ export class CandlestickChart {
   }
 
   private timeToIndex(time: number, bars: Bar[]): number {
+    if (!Number.isFinite(time)) return NaN;
     if (bars.length === 0) return 0;
     if (bars.length === 1) return (time - bars[0].time) / Math.max(1, this.intervalSec);
     if (time <= bars[0].time) {
@@ -1084,47 +1164,8 @@ export class CandlestickChart {
     return price.toFixed(this.decimals);
   }
 
-  private static readonly etFormatter: Intl.DateTimeFormat | null = (() => {
-    try {
-      return new Intl.DateTimeFormat('en-US', {
-        timeZone: 'America/New_York',
-        year: 'numeric',
-        month: 'short',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      });
-    } catch {
-      return null;
-    }
-  })();
-
   private getETParts(unix: number): { year: string; mon: string; day: string; hh: string; mm: string; dayKey: string } {
-    const fmt = CandlestickChart.etFormatter;
-    if (fmt) {
-      const parts = fmt.formatToParts(new Date(unix * 1000));
-      let year = '';
-      let mon = '';
-      let day = '';
-      let hh = '00';
-      let mm = '00';
-      for (const p of parts) {
-        if (p.type === 'year') year = p.value;
-        else if (p.type === 'month') mon = p.value;
-        else if (p.type === 'day') day = p.value;
-        else if (p.type === 'hour') hh = p.value === '24' ? '00' : p.value.padStart(2, '0');
-        else if (p.type === 'minute') mm = p.value.padStart(2, '0');
-      }
-      return { year, mon, day, hh, mm, dayKey: `${year}-${mon}-${day}` };
-    }
-    const et = new Date((unix - 5 * 3600) * 1000);
-    const year = String(et.getUTCFullYear());
-    const mon = MONTHS_SHORT[et.getUTCMonth()];
-    const day = String(et.getUTCDate());
-    const hh = String(et.getUTCHours()).padStart(2, '0');
-    const mm = String(et.getUTCMinutes()).padStart(2, '0');
-    return { year, mon, day, hh, mm, dayKey: `${year}-${mon}-${day}` };
+    return getETParts(unix);
   }
 
   private formatTimeTick(unix: number, showDate: boolean): string {
@@ -1331,13 +1372,34 @@ export class CandlestickChart {
 
     ctx.restore();
 
-    // Draw right-axis tags for last price & priceLines (unclipped on axis)
+    // Draw right-axis tags for last price, priceLines & hline drawings (unclipped on axis)
     this.drawAxisTag(ctx, L, lastY, this.formatPrice(lastBar.close), lastColor, '#FFFFFF');
     for (const pl of this.priceLines) {
       if (pl.axisTag === false) continue;
       const py = this.priceToY(pl.price);
       if (py >= L.plotTop + 6 && py <= L.plotTop + L.priceHeight - 6) {
         this.drawAxisTag(ctx, L, py, this.formatPrice(pl.price), pl.color, '#FFFFFF');
+      }
+    }
+    for (const drw of this.drawings) {
+      if (drw.type !== 'hline' || drw.points.length === 0) continue;
+      const py = this.priceToY(drw.points[0].price);
+      if (py >= L.plotTop + 6 && py <= L.plotTop + L.priceHeight - 6) {
+        const stroke = drw.id === this.hoveredDrawingId ? p.eraseHighlight : drw.color ?? p.drawingDefault;
+        this.drawAxisTag(ctx, L, py, this.formatPrice(drw.points[0].price), stroke, '#FFFFFF');
+      }
+    }
+    if (this.draftDrawing && this.draftDrawing.type === 'hline' && this.draftDrawing.points.length > 0) {
+      const py = this.priceToY(this.draftDrawing.points[0].price);
+      if (py >= L.plotTop + 6 && py <= L.plotTop + L.priceHeight - 6) {
+        this.drawAxisTag(
+          ctx,
+          L,
+          py,
+          this.formatPrice(this.draftDrawing.points[0].price),
+          this.draftDrawing.color ?? p.drawingDefault,
+          '#FFFFFF',
+        );
       }
     }
 
@@ -1389,16 +1451,19 @@ export class CandlestickChart {
 
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    for (let v = pStart; v <= this.currentPriceMax; v += pStep) {
+    for (let v = pStart, iter = 0; v <= this.currentPriceMax && iter < 200; iter += 1) {
       const y = Math.round(this.priceToY(v)) + 0.5;
-      if (y < L.plotTop + 10 || y > L.plotTop + L.priceHeight - 10) continue;
-      ctx.beginPath();
-      ctx.moveTo(L.plotLeft, y);
-      ctx.lineTo(L.plotLeft + L.plotWidth, y);
-      ctx.stroke();
+      if (y >= L.plotTop + 10 && y <= L.plotTop + L.priceHeight - 10) {
+        ctx.beginPath();
+        ctx.moveTo(L.plotLeft, y);
+        ctx.lineTo(L.plotLeft + L.plotWidth, y);
+        ctx.stroke();
 
-      ctx.fillStyle = p.axisText;
-      ctx.fillText(this.formatPrice(v), L.axisLeft + 8, y);
+        ctx.fillStyle = p.axisText;
+        ctx.fillText(this.formatPrice(v), L.axisLeft + 8, y);
+      }
+      if (v + pStep <= v) break;
+      v += pStep;
     }
 
     // Vertical time grid + bottom labels
@@ -1775,7 +1840,7 @@ export class CandlestickChart {
   ): void {
     for (const m of this.markers) {
       const idx = Math.round(this.timeToIndex(m.time, bars));
-      if (idx < minIdx - 2 || idx > maxIdx + 2 || idx < 0 || idx >= bars.length) continue;
+      if (!Number.isFinite(idx) || idx < minIdx - 2 || idx > maxIdx + 2 || idx < 0 || idx >= bars.length) continue;
       const bar = bars[idx];
       const cx = this.indexToX(idx);
       const shape = m.shape ?? 'arrowUp';
@@ -2072,7 +2137,6 @@ export class CandlestickChart {
         ctx.lineTo(L.plotLeft + L.plotWidth, a.y);
         ctx.stroke();
         ctx.setLineDash([]);
-        this.drawAxisTag(ctx, L, a.y, this.formatPrice(drw.points[0].price), stroke, '#FFFFFF');
         if (drw.label || drw.text) {
           ctx.font = `600 10.5px ${FONT_SANS}`;
           ctx.fillStyle = stroke;
@@ -2102,7 +2166,13 @@ export class CandlestickChart {
         let ex = L.plotLeft + L.plotWidth;
         let ey = a.y;
         if (len > 1) {
-          const scale = (L.width + L.height) / len;
+          const farDist = Math.max(
+            Math.hypot(a.x, a.y),
+            Math.hypot(L.width - a.x, a.y),
+            Math.hypot(a.x, L.height - a.y),
+            Math.hypot(L.width - a.x, L.height - a.y),
+          );
+          const scale = (farDist + 16) / len;
           ex = a.x + dx * scale;
           ey = a.y + dy * scale;
         }
@@ -2197,8 +2267,9 @@ export class CandlestickChart {
         const risk = Math.max(1e-8, Math.abs(entry - stop));
         const reward = Math.abs(target - entry);
         const rr = reward / risk;
-        const rewardPct = entry !== 0 ? (reward / entry) * 100 : 0;
-        const riskPct = entry !== 0 ? (risk / entry) * 100 : 0;
+        const absEntry = Math.abs(entry);
+        const rewardPct = absEntry !== 0 ? (reward / absEntry) * 100 : 0;
+        const riskPct = absEntry !== 0 ? (risk / absEntry) * 100 : 0;
 
         // Profit target translucent green box
         const winTop = Math.min(yEntry, yTarget);
@@ -2305,7 +2376,7 @@ export class CandlestickChart {
     const tol = 9;
     for (let i = this.drawings.length - 1; i >= 0; i -= 1) {
       const drw = this.drawings[i];
-      if (drw.points.length === 0) continue;
+      if (drw.locked || drw.points.length === 0) continue;
       const a = this.pointToXY(drw.points[0], bars);
       const b = drw.points[1] ? this.pointToXY(drw.points[1], bars) : a;
 
@@ -2337,18 +2408,25 @@ export class CandlestickChart {
         }
         case 'longPos':
         case 'shortPos': {
-          const { stop, target } = this.getPositionLevels(drw);
+          const { entry, stop, target } = this.getPositionLevels(drw);
+          const yEntry = this.priceToY(entry);
+          const yStop = this.priceToY(stop);
+          const yTarget = this.priceToY(target);
           const minX = Math.min(a.x, b.x) - 4;
           const maxX = Math.max(a.x, b.x, minX + 92) + 4;
-          const minY = Math.min(this.priceToY(stop), this.priceToY(target)) - 6;
-          const maxY = Math.max(this.priceToY(stop), this.priceToY(target)) + 6;
+          const minY = Math.min(yEntry, yStop, yTarget) - 6;
+          const maxY = Math.max(yEntry, yStop, yTarget) + 6;
           if (x >= minX && x <= maxX && y >= minY && y <= maxY) return drw;
           break;
         }
         case 'text': {
           const content = drw.text ?? drw.label ?? 'Note';
-          const estW = Math.max(40, content.length * 7 + 16);
-          if (x >= a.x - 4 && x <= a.x + estW && y >= a.y - 14 && y <= a.y + 14) return drw;
+          this.ctx.save();
+          this.ctx.font = `600 11.5px ${FONT_SANS}`;
+          const tw = this.ctx.measureText(content).width;
+          this.ctx.restore();
+          const pw = tw + 14;
+          if (x >= a.x - 4 && x <= a.x + pw + 4 && y >= a.y - 14 && y <= a.y + 14) return drw;
           break;
         }
       }
@@ -2419,14 +2497,41 @@ export class CandlestickChart {
 
     this.container.appendChild(input);
     this.textInputEl = input;
-    setTimeout(() => input.focus(), 0);
+    this.textInputBlurHandler = commit;
+    this.textInputFocusTimer = setTimeout(() => {
+      this.textInputFocusTimer = null;
+      if (!this.destroyed && this.textInputEl === input) {
+        input.focus();
+      }
+    }, 0);
   }
 
   private closeTextInput(): void {
+    if (this.textInputFocusTimer !== null) {
+      clearTimeout(this.textInputFocusTimer);
+      this.textInputFocusTimer = null;
+    }
     if (this.textInputEl) {
+      if (this.textInputBlurHandler) {
+        this.textInputEl.removeEventListener('blur', this.textInputBlurHandler);
+        this.textInputBlurHandler = null;
+      }
       this.textInputEl.remove();
       this.textInputEl = null;
     }
+  }
+
+  private emitCrosshairClear(): void {
+    if (!this.crosshairActive) return;
+    this.crosshairActive = false;
+    this.options.onCrosshairMove?.({ bar: null, index: -1, price: NaN, time: 0, x: -1, y: -1 });
+  }
+
+  private clampViewEnd(viewEnd: number, barsLength: number): number {
+    if (barsLength <= 0) return viewEnd;
+    const maxEnd = barsLength + Math.max(25, Math.round((this.layout.plotWidth / this.barSpacing) * 0.7));
+    const minEnd = Math.min(barsLength - 1, 5);
+    return clamp(viewEnd, minEnd, maxEnd);
   }
 
   private onMouseDown(ev: MouseEvent): void {
@@ -2441,7 +2546,11 @@ export class CandlestickChart {
       this.isScalingY = true;
       this.dragStartY = y;
       this.dragStartYZoom = this.yZoomFactor;
+      this.pointerX = null;
+      this.pointerY = null;
+      this.emitCrosshairClear();
       this.updateCursor();
+      this.scheduleRender();
       return;
     }
 
@@ -2457,7 +2566,11 @@ export class CandlestickChart {
       this.movedDuringDrag = false;
       this.dragStartX = x;
       this.dragStartViewEnd = this.viewEndIndex;
+      this.pointerX = null;
+      this.pointerY = null;
+      this.emitCrosshairClear();
       this.updateCursor();
+      this.scheduleRender();
       return;
     }
 
@@ -2541,6 +2654,9 @@ export class CandlestickChart {
     if (this.isScalingY) {
       const dy = y - this.dragStartY;
       this.yZoomFactor = clamp(this.dragStartYZoom * Math.exp(-dy * 0.008), 0.25, 6);
+      this.pointerX = null;
+      this.pointerY = null;
+      this.emitCrosshairClear();
       this.scheduleRender();
       return;
     }
@@ -2549,16 +2665,20 @@ export class CandlestickChart {
       const dx = x - this.dragStartX;
       if (Math.abs(dx) > 4) this.movedDuringDrag = true;
       const barDelta = dx / this.barSpacing;
-      const maxEnd = bars.length + Math.max(25, Math.round(L.plotWidth / this.barSpacing * 0.7));
-      const minEnd = Math.min(bars.length - 1, 5);
-      this.viewEndIndex = clamp(this.dragStartViewEnd - barDelta, minEnd, maxEnd);
+      this.viewEndIndex = this.clampViewEnd(this.dragStartViewEnd - barDelta, bars.length);
+      this.pointerX = null;
+      this.pointerY = null;
+      this.emitCrosshairClear();
       this.scheduleRender();
       return;
     }
 
     // Track pointer inside canvas bounds for crosshair & draft preview
     const inside = x >= 0 && x <= L.width && y >= 0 && y <= L.height;
-    if (!inside && !this.draftDrawing) return;
+    if (!inside && !this.draftDrawing) {
+      this.emitCrosshairClear();
+      return;
+    }
 
     this.pointerX = x;
     this.pointerY = y;
@@ -2582,17 +2702,29 @@ export class CandlestickChart {
       this.scheduleRender();
     }
 
-    // Emit crosshair callback
-    if (this.options.onCrosshairMove && bars.length > 0 && x <= L.plotWidth && y <= L.timeAxisTop) {
-      const idx = clamp(Math.round(this.xToIndex(x)), 0, bars.length - 1);
-      this.options.onCrosshairMove({
-        bar: bars[idx] ?? null,
-        index: idx,
-        price: this.yToPrice(y),
-        time: this.indexToTime(idx, bars),
-        x,
-        y,
-      });
+    // Emit crosshair callback (avoid bogus extrapolated price in RSI pane; clear on axes)
+    const inPlot =
+      bars.length > 0 &&
+      x >= L.plotLeft &&
+      x <= L.plotLeft + L.plotWidth &&
+      y >= L.plotTop &&
+      y <= L.timeAxisTop;
+    if (inPlot) {
+      this.crosshairActive = true;
+      if (this.options.onCrosshairMove) {
+        const idx = clamp(Math.round(this.xToIndex(x)), 0, bars.length - 1);
+        const price = y <= L.priceHeight ? this.yToPrice(y) : NaN;
+        this.options.onCrosshairMove({
+          bar: bars[idx] ?? null,
+          index: idx,
+          price,
+          time: this.indexToTime(idx, bars),
+          x,
+          y,
+        });
+      }
+    } else {
+      this.emitCrosshairClear();
     }
   }
 
@@ -2636,6 +2768,7 @@ export class CandlestickChart {
     this.pointerX = null;
     this.pointerY = null;
     this.hoveredDrawingId = null;
+    this.crosshairActive = false;
     this.options.onCrosshairMove?.({ bar: null, index: -1, price: NaN, time: 0, x: -1, y: -1 });
     this.scheduleRender();
   }
@@ -2653,7 +2786,9 @@ export class CandlestickChart {
     const anchorIdx = this.xToIndex(anchorX);
     this.barSpacing = clamp(this.barSpacing * factor, minSpacing, maxSpacing);
     const rightEdge = this.layout.plotLeft + this.layout.plotWidth;
-    this.viewEndIndex = anchorIdx + (rightEdge - anchorX) / this.barSpacing;
+    const nextViewEnd = anchorIdx + (rightEdge - anchorX) / this.barSpacing;
+    const bars = this.getVisibleBars();
+    this.viewEndIndex = bars.length > 0 ? this.clampViewEnd(nextViewEnd, bars.length) : nextViewEnd;
     this.scheduleRender();
   }
 

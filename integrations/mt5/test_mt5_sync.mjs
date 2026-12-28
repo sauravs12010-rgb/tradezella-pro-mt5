@@ -326,22 +326,66 @@ async function runUnitTests() {
     // Deposits & withdrawals MUST NOT appear as trades
     assert.equal(utf16Result.summary.deposits, 10000);
     assert.equal(utf16Result.summary.withdrawals, 500);
+    assert.equal(allTrades.length, 5, `Expected 5 trades (4 closed + 1 open), got ${allTrades.length}`);
     assert.ok(allTrades.every((t) => t.symbol && t.symbol.length > 0), 'No blank/balance trades');
     assert.ok(allTrades.every((t) => t.isReal === true), 'Every trade tagged isReal: true');
+    assert.ok(allTrades.every((t) => t.isDemo === false), 'Real report trades tagged isDemo: false');
 
-    // Partial close XAUUSD (0.4 + 0.6 = 1.0 lot, gross 300+850 = 1150)
+    // Partial close XAUUSD (0.4 + 0.6 = 1.0 lot, gross 300+850 = 1150, comm 7, swap -1.5, net 1141.5)
     const gold = allTrades.find((t) => t.symbol === 'XAUUSD');
     assert.ok(gold, 'Gold trade must exist');
     assert.equal(gold.status, 'Win');
     assert.equal(gold.grossPnl, 1150);
+    assert.equal(gold.commissions, 7);
+    assert.equal(gold.fees, 0);
     assert.equal(gold.quantity, 1);
     assert.equal(gold.swap, -1.5);
+    assert.equal(gold.netPnl, 1141.5);
     assert.ok(gold.stopLoss === 2630, `Expected SL 2630 from Orders fallback, got ${gold.stopLoss}`);
+
+    // EURUSD.raw normalized trade
+    const eur = allTrades.find((t) => t.symbol === 'EURUSD');
+    assert.ok(eur, 'EURUSD trade must exist');
+    assert.equal(eur.status, 'Win');
+    assert.equal(eur.side, 'Short');
+    assert.equal(eur.grossPnl, 600);
+    assert.equal(eur.commissions, 14);
+    assert.equal(eur.fees, 0);
+    assert.equal(eur.swap, 0);
+    assert.equal(eur.netPnl, 586);
+    assert.equal(eur.stopLoss, 1.089);
+
+    // USDJPY inout reversal split into 2 exact legs
+    const jpyLegs = allTrades.filter((t) => t.symbol === 'USDJPY');
+    assert.equal(jpyLegs.length, 2, `Expected 2 USDJPY inout legs, got ${jpyLegs.length}`);
+    const jpyLong = jpyLegs.find((t) => t.side === 'Long');
+    const jpyShort = jpyLegs.find((t) => t.side === 'Short');
+    assert.ok(jpyLong && jpyShort, 'Expected both Long and Short legs for USDJPY inout reversal');
+    assert.equal(jpyLong.status, 'Loss');
+    assert.equal(jpyLong.quantity, 1);
+    assert.equal(jpyLong.avgEntry, 154.2);
+    assert.equal(jpyLong.avgExit, 153.95);
+    assert.equal(jpyLong.grossPnl, -162.39);
+    assert.equal(jpyLong.commissions, 5.25);
+    assert.equal(jpyLong.fees, 0.5);
+    assert.equal(jpyLong.netPnl, -168.14);
+    assert.equal(jpyLong.stopLoss, 153.7);
+    assert.equal(jpyShort.status, 'Win');
+    assert.equal(jpyShort.quantity, 1);
+    assert.equal(jpyShort.avgEntry, 153.95);
+    assert.equal(jpyShort.avgExit, 153.65);
+    assert.equal(jpyShort.grossPnl, 195.25);
+    assert.equal(jpyShort.commissions, 5.25);
+    assert.equal(jpyShort.fees, 0);
+    assert.equal(jpyShort.netPnl, 190);
 
     // Open position NAS100
     const nas = allTrades.find((t) => t.symbol === 'NAS100');
     assert.ok(nas, 'NAS100 open position must exist');
     assert.equal(nas.status, 'Open');
+    assert.equal(nas.entryPrice, 21450.25);
+    assert.equal(nas.marketPrice, 21490.25);
+    assert.equal(nas.stopLoss, 21380);
     assert.equal(utf16Result.openPositionsCount, 1);
   });
 
@@ -365,7 +409,14 @@ async function runUnitTests() {
     const eur = res.newTrades.find((t) => t.symbol === 'EURUSD');
     const jpy = res.newTrades.find((t) => t.symbol === 'USDJPY');
     assert.ok(eur && eur.status === 'Win');
+    assert.equal(eur.commissions, 7);
+    assert.equal(eur.grossPnl, 420);
+    assert.equal(eur.netPnl, 413);
     assert.ok(jpy && jpy.status === 'Loss');
+    assert.equal(jpy.commissions, 3.5);
+    assert.equal(jpy.swap, -0.2);
+    assert.equal(jpy.grossPnl, -96.52);
+    assert.equal(jpy.netPnl, -100.22);
   });
 
   await test('MT5 CSV Deals export parses cleanly', () => {
@@ -374,6 +425,8 @@ async function runUnitTests() {
     assert.equal(res.newTrades.length, 1);
     assert.equal(res.newTrades[0].symbol, 'XAUUSD');
     assert.equal(res.newTrades[0].grossPnl, 110);
+    assert.equal(res.newTrades[0].commissions, 2.8);
+    assert.equal(res.newTrades[0].netPnl, 107.2);
   });
 
   await test('groupMT5DealsToTrades transitions open position -> closed Win on closing deal', () => {
@@ -455,6 +508,10 @@ async function runUnitTests() {
     assert.equal(r2.newTrades.length, 0);
     assert.equal(r2.updatedTrades.length, 1);
     assert.equal(r2.updatedTrades[0].status, 'Win');
+    assert.equal(r2.updatedTrades[0].grossPnl, 450);
+    assert.equal(r2.updatedTrades[0].commissions, 7);
+    assert.equal(r2.updatedTrades[0].fees, 0);
+    assert.equal(r2.updatedTrades[0].swap, 0);
     assert.equal(r2.updatedTrades[0].netPnl, 443);
     assert.equal(r2.updatedTrades[0].stopLoss, 1.082);
   });
@@ -480,8 +537,291 @@ async function runUnitTests() {
     );
     const gold = res.newTrades.find((t) => t.symbol === 'XAUUSD');
     const jpyLegs = res.newTrades.filter((t) => t.symbol === 'USDJPY');
-    assert.ok(gold && gold.executions.length === 3 && gold.grossPnl === 1220 && gold.stopLoss === 2630);
+    assert.ok(gold);
+    assert.equal(gold.status, 'Win');
+    assert.equal(gold.executions.length, 3);
+    assert.equal(gold.quantity, 1);
+    assert.equal(gold.grossPnl, 1220);
+    assert.equal(gold.commissions, 7);
+    assert.equal(gold.fees, 0);
+    assert.equal(gold.swap, -1.5);
+    assert.equal(gold.netPnl, 1211.5);
+    assert.equal(gold.stopLoss, 2630);
+    assert.equal(gold.takeProfit, 2670);
+
     assert.equal(jpyLegs.length, 2, `Expected inout reversal to split into 2 USDJPY trades, got ${jpyLegs.length}`);
+    const longLeg = jpyLegs.find((t) => t.side === 'Long');
+    const shortLeg = jpyLegs.find((t) => t.side === 'Short');
+    assert.ok(longLeg && shortLeg);
+    assert.equal(longLeg.quantity, 1);
+    assert.equal(longLeg.avgEntry, 154.2);
+    assert.equal(longLeg.avgExit, 153.95);
+    assert.equal(longLeg.grossPnl, -162.39);
+    assert.equal(longLeg.commissions, 5.25);
+    assert.equal(longLeg.fees, 0);
+    assert.equal(longLeg.netPnl, -167.64);
+    assert.equal(longLeg.stopLoss, 153.7);
+    assert.equal(longLeg.executions.length, 2);
+    assert.equal(shortLeg.quantity, 1);
+    assert.equal(shortLeg.avgEntry, 153.95);
+    assert.equal(shortLeg.avgExit, 153.65);
+    assert.equal(shortLeg.grossPnl, 195.25);
+    assert.equal(shortLeg.commissions, 5.25);
+    assert.equal(shortLeg.fees, 0);
+    assert.equal(shortLeg.netPnl, 190);
+    assert.equal(shortLeg.executions.length, 2);
+  });
+
+  await test('Multiple FIFO round-trips without positionId split into separate trades', () => {
+    const res = groupMT5DealsToTrades(
+      {
+        source: 'html',
+        account: { login: '112233', currency: 'USD', balance: 10186, equity: 10186 },
+        deals: [
+          { deal: '10', symbol: 'EURUSD', type: 'buy', direction: 'in', volume: 1.0, price: 1.08, profit: 0, commission: -3.5, fee: 0, swap: 0, time: '2026.12.20 09:00:00' },
+          { deal: '11', symbol: 'EURUSD', type: 'sell', direction: 'out', volume: 1.0, price: 1.085, profit: 500, commission: -3.5, fee: 0, swap: 0, time: '2026.12.20 10:00:00' },
+          { deal: '12', symbol: 'EURUSD', type: 'buy', direction: 'in', volume: 1.0, price: 1.084, profit: 0, commission: -3.5, fee: 0, swap: 0, time: '2026.12.20 11:00:00' },
+          { deal: '13', symbol: 'EURUSD', type: 'sell', direction: 'out', volume: 1.0, price: 1.081, profit: -300, commission: -3.5, fee: 0, swap: 0, time: '2026.12.20 12:00:00' },
+        ],
+        positions: [],
+      },
+      [],
+      'acc-unit-fifo'
+    );
+    assert.equal(res.newTrades.length, 2, `Expected 2 distinct FIFO trades, got ${res.newTrades.length}`);
+    const win = res.newTrades.find((t) => t.status === 'Win');
+    const loss = res.newTrades.find((t) => t.status === 'Loss');
+    assert.ok(win && loss, 'Expected one Win and one Loss round-trip');
+    assert.equal(win.quantity, 1);
+    assert.equal(win.avgEntry, 1.08);
+    assert.equal(win.avgExit, 1.085);
+    assert.equal(win.grossPnl, 500);
+    assert.equal(win.commissions, 7);
+    assert.equal(win.netPnl, 493);
+    assert.equal(loss.quantity, 1);
+    assert.equal(loss.avgEntry, 1.084);
+    assert.equal(loss.avgExit, 1.081);
+    assert.equal(loss.grossPnl, -300);
+    assert.equal(loss.commissions, 7);
+    assert.equal(loss.netPnl, -307);
+    assert.notEqual(win.mt5PositionId, loss.mt5PositionId);
+  });
+
+  await test('Partial close combined with live openPos preserves history details', () => {
+    const res = groupMT5DealsToTrades(
+      {
+        source: 'ea',
+        isFinalBatch: true,
+        account: { login: '445566', currency: 'USD', balance: 10391.6, equity: 11290.6 },
+        deals: [
+          { deal: '301', ticket: '301', order: '31', positionId: '7001', symbol: 'XAUUSD', type: 'buy', direction: 'in', volume: 1.0, price: 2640, sl: 2630, tp: 2670, profit: 0, commission: -7, fee: 0, swap: 0, time: '2026.12.22 09:00:00' },
+          { deal: '302', ticket: '302', order: '32', positionId: '7001', symbol: 'XAUUSD', type: 'sell', direction: 'out', volume: 0.4, price: 2650, profit: 400, commission: -1.4, fee: 0, swap: -0.5, time: '2026.12.22 10:00:00' },
+        ],
+        positions: [
+          { ticket: '7001', positionId: '7001', symbol: 'XAUUSD', type: 'buy', volume: 0.6, openPrice: 2640, marketPrice: 2655, sl: 2630, tp: 2670, profit: 900, swap: -1.0, commission: 0, openTime: '2026.12.22 09:00:00' },
+        ],
+      },
+      [],
+      'acc-unit-partial-open'
+    );
+    assert.equal(res.newTrades.length, 1);
+    const trade = res.newTrades[0];
+    assert.equal(trade.status, 'Open');
+    assert.equal(trade.quantity, 0.6);
+    assert.equal(trade.marketPrice, 2655);
+    assert.equal(trade.stopLoss, 2630);
+    assert.ok(trade.commissions > 0, `Expected entry/deal commission preserved, got ${trade.commissions}`);
+    assert.ok(trade.executions.length >= 2, `Expected partial-close executions preserved, got ${trade.executions.length}`);
+    assert.ok(
+      trade.executions.some((e) => e.action === 'Sell' && Math.abs(e.quantity - 0.4) < 1e-4),
+      'Partial close execution (0.4 Sell) must be preserved'
+    );
+  });
+
+  await test('Same-second deal ordering processes entry before exit even when unsorted', () => {
+    const res = groupMT5DealsToTrades(
+      {
+        source: 'ea',
+        isFinalBatch: true,
+        account: { login: '556677', currency: 'USD', balance: 10143, equity: 10143 },
+        positions: [],
+        deals: [
+          { deal: '1002', ticket: '1002', order: '102', positionId: '9100', symbol: 'EURUSD', type: 'sell', direction: 'out', volume: 1.0, price: 1.0815, profit: 150, commission: -3.5, fee: 0, swap: 0, time: '2026.12.22 10:00:00' },
+          { deal: '1001', ticket: '1001', order: '101', positionId: '9100', symbol: 'EURUSD', type: 'buy', direction: 'in', volume: 1.0, price: 1.08, sl: 1.078, profit: 0, commission: -3.5, fee: 0, swap: 0, time: '2026.12.22 10:00:00' },
+        ],
+      },
+      [],
+      'acc-unit-samesec'
+    );
+    assert.equal(res.newTrades.length, 1);
+    const trade = res.newTrades[0];
+    assert.equal(trade.side, 'Long');
+    assert.equal(trade.status, 'Win');
+    assert.equal(trade.avgEntry, 1.08);
+    assert.equal(trade.avgExit, 1.0815);
+    assert.equal(trade.grossPnl, 150);
+    assert.equal(trade.commissions, 7);
+    assert.equal(trade.netPnl, 143);
+    assert.equal(trade.executions.length, 2);
+    assert.equal(trade.executions[0].action, 'Buy');
+    assert.equal(trade.executions[1].action, 'Sell');
+  });
+
+  await test('Blank direction deals treat same-side additions as scale-ins before opposite close', () => {
+    const res = groupMT5DealsToTrades(
+      {
+        source: 'csv',
+        account: { login: '667788', currency: 'USD', balance: 10800, equity: 10800 },
+        positions: [],
+        deals: [
+          { deal: '2001', positionId: '8001', symbol: 'EURUSD', type: 'buy', direction: '', volume: 1.0, price: 1.08, profit: 0, commission: 0, fee: 0, swap: 0, time: '2026.12.22 09:00:00' },
+          { deal: '2002', positionId: '8001', symbol: 'EURUSD', type: 'buy', direction: '', volume: 1.0, price: 1.082, profit: 0, commission: 0, fee: 0, swap: 0, time: '2026.12.22 09:10:00' },
+          { deal: '2003', positionId: '8001', symbol: 'EURUSD', type: 'sell', direction: '', volume: 2.0, price: 1.085, profit: 800, commission: 0, fee: 0, swap: 0, time: '2026.12.22 10:00:00' },
+        ],
+      },
+      [],
+      'acc-unit-scalein'
+    );
+    assert.equal(res.newTrades.length, 1);
+    const trade = res.newTrades[0];
+    assert.equal(trade.side, 'Long');
+    assert.equal(trade.status, 'Win');
+    assert.equal(trade.quantity, 2);
+    assert.equal(trade.avgEntry, 1.081);
+    assert.equal(trade.avgExit, 1.085);
+    assert.equal(trade.grossPnl, 800);
+    assert.equal(trade.executions.length, 3);
+  });
+
+  await test('CSV with Side header and no ID/Deal column parses cleanly', () => {
+    const csv = [
+      'Time,Symbol,Side,Direction,Volume,Price,Commission,Fee,Swap,Profit,Comment',
+      '2026.12.20 09:00:00,EURUSD,buy,in,1.00,1.08000,-3.50,0.00,0.00,0.00,Open long',
+      '2026.12.20 11:00:00,EURUSD,sell,out,1.00,1.08300,-3.50,0.00,0.00,300.00,Close long',
+    ].join('\n');
+    const parsed = parseMT5CSV(csv);
+    assert.equal(parsed.deals.length, 2);
+    assert.equal(parsed.deals[0].type, 'buy');
+    assert.equal(parsed.deals[1].type, 'sell');
+    const res = parseAndConvertMT5Report(csv, [], 'acc-unit-csv-side');
+    assert.equal(res.newTrades.length, 1);
+    assert.equal(res.newTrades[0].side, 'Long');
+    assert.equal(res.newTrades[0].status, 'Win');
+    assert.equal(res.newTrades[0].grossPnl, 300);
+    assert.equal(res.newTrades[0].commissions, 7);
+    assert.equal(res.newTrades[0].netPnl, 293);
+  });
+
+  await test('Positions CSV containing Direction column is parsed as Positions, not Deals', () => {
+    const csv = [
+      'Position,Symbol,Direction,Volume,Open Time,Open Price,Close Time,Close Price,Commission,Swap,Profit,Comment',
+      '55001,XAUUSD,buy,0.50,2026.12.20 09:00:00,2640.00,2026.12.20 11:00:00,2650.00,-3.50,0.00,500.00,Pos CSV win',
+      '55002,EURUSD,sell,1.00,2026.12.20 12:00:00,1.09000,2026.12.20 14:00:00,1.08700,-7.00,0.00,300.00,Pos CSV short',
+    ].join('\n');
+    const parsed = parseMT5CSV(csv);
+    assert.equal(parsed.closedPositions.length, 2);
+    assert.equal(parsed.deals.length, 0);
+    const res = parseAndConvertMT5Report(csv, [], 'acc-unit-pos-dir');
+    assert.equal(res.newTrades.length, 2);
+    const gold = res.newTrades.find((t) => t.symbol === 'XAUUSD');
+    const eur = res.newTrades.find((t) => t.symbol === 'EURUSD');
+    assert.ok(gold && gold.side === 'Long' && gold.grossPnl === 500 && gold.commissions === 3.5 && gold.netPnl === 496.5);
+    assert.ok(eur && eur.side === 'Short' && eur.grossPnl === 300 && eur.commissions === 7 && eur.netPnl === 293);
+  });
+
+  await test('Session classification respects US DST (EDT vs EST)', () => {
+    const res = groupMT5DealsToTrades(
+      {
+        source: 'ea',
+        account: { login: '778800', currency: 'USD', balance: 10200, equity: 10200 },
+        positions: [],
+        deals: [
+          // Summer (Jul 15, EDT = UTC-4): 14:00 UTC = 10:00 ET -> NY Open
+          { deal: '401', positionId: '4001', symbol: 'EURUSD', type: 'buy', direction: 'in', volume: 1.0, price: 1.08, profit: 0, commission: 0, fee: 0, swap: 0, time: '2026.07.15 14:00:00' },
+          { deal: '402', positionId: '4001', symbol: 'EURUSD', type: 'sell', direction: 'out', volume: 1.0, price: 1.081, profit: 100, commission: 0, fee: 0, swap: 0, time: '2026.07.15 14:30:00' },
+          // Winter (Dec 15, EST = UTC-5): 14:00 UTC = 09:00 ET -> London
+          { deal: '403', positionId: '4002', symbol: 'GBPUSD', type: 'buy', direction: 'in', volume: 1.0, price: 1.26, profit: 0, commission: 0, fee: 0, swap: 0, time: '2026.12.15 14:00:00' },
+          { deal: '404', positionId: '4002', symbol: 'GBPUSD', type: 'sell', direction: 'out', volume: 1.0, price: 1.261, profit: 100, commission: 0, fee: 0, swap: 0, time: '2026.12.15 14:30:00' },
+        ],
+      },
+      [],
+      'acc-unit-dst'
+    );
+    const summerTrade = res.newTrades.find((t) => t.symbol === 'EURUSD');
+    const winterTrade = res.newTrades.find((t) => t.symbol === 'GBPUSD');
+    assert.ok(summerTrade && winterTrade);
+    assert.equal(summerTrade.session, 'NY Open', `Expected summer 14:00 UTC to be NY Open (EDT), got ${summerTrade.session}`);
+    assert.equal(winterTrade.session, 'London', `Expected winter 14:00 UTC to be London (EST), got ${winterTrade.session}`);
+  });
+
+  await test('parseMT5Number handles scientific notation and Unicode minus', () => {
+    assert.equal(parseMT5Number('\u2212123.45'), -123.45);
+    assert.equal(parseMT5Number('\u22121 234,56'), -1234.56);
+    assert.equal(parseMT5Number('1e-5'), 1e-5);
+    assert.equal(parseMT5Number('1.5e-4'), 0.00015);
+    assert.equal(parseMT5Number('-2.5E+3'), -2500);
+    assert.equal(parseMT5Number('\u22121e-4'), -0.0001);
+  });
+
+  await test('groupMT5DealsToTrades ignores balance: null and falls back to deal balance', () => {
+    const res = groupMT5DealsToTrades(
+      {
+        source: 'ea',
+        account: { login: '12345', currency: 'USD', balance: null, equity: null },
+        positions: [],
+        deals: [
+          { deal: '501', symbol: '', type: 'balance', direction: '', volume: 0, price: 0, profit: 10000, balance: 10000, time: '2026.12.20 08:00:00' },
+          { deal: '502', positionId: '5002', symbol: 'EURUSD', type: 'buy', direction: 'in', volume: 1.0, price: 1.08, profit: 0, commission: 0, fee: 0, swap: 0, balance: 10000, time: '2026.12.20 09:00:00' },
+          { deal: '503', positionId: '5002', symbol: 'EURUSD', type: 'sell', direction: 'out', volume: 1.0, price: 1.085, profit: 500, commission: 0, fee: 0, swap: 0, balance: 10500, time: '2026.12.20 10:00:00' },
+        ],
+      },
+      [],
+      'acc-unit-null-bal'
+    );
+    assert.equal(res.accountPatch.balance, 10500);
+    assert.equal(res.accountPatch.equity, undefined);
+  });
+
+  await test('parseMT5HTMLReport ignores Balance Drawdown summary rows', () => {
+    const html = `<!DOCTYPE html><html><body><table>
+      <tr><th colspan="4"><b>Summary</b></th></tr>
+      <tr><td>Balance Drawdown Absolute:</td><td><b>120.50</b></td><td>Balance Drawdown Maximal:</td><td><b>450.00 (4.20%)</b></td></tr>
+      <tr><td>Balance Drawdown Relative:</td><td><b>4.20% (450.00)</b></td><td>Equity Drawdown Maximal:</td><td><b>600.00</b></td></tr>
+      <tr><td>Balance:</td><td><b>10 500.00</b></td><td>Equity:</td><td><b>10 500.00</b></td></tr>
+    </table></body></html>`;
+    const parsed = parseMT5HTMLReport(html);
+    assert.equal(parsed.account.balance, 10500);
+    assert.equal(parsed.account.equity, 10500);
+  });
+
+  await test('parseMT5HTMLReport expands colspan balance rows in Deals table', () => {
+    const html = `<!DOCTYPE html><html><body><table>
+      <tr><th colspan="14"><b>Deals</b></th></tr>
+      <tr>
+        <td>Time</td><td>Deal</td><td>Symbol</td><td>Type</td><td>Direction</td><td>Volume</td>
+        <td>Price</td><td>Order</td><td>Commission</td><td>Fee</td><td>Swap</td><td>Profit</td><td>Balance</td><td>Comment</td>
+      </tr>
+      <tr>
+        <td>2026.12.19 08:00:00</td><td>3000001</td><td></td><td>balance</td>
+        <td colspan="7"></td><td>10 000.00</td><td>10 000.00</td><td>Initial Deposit</td>
+      </tr>
+      <tr>
+        <td>2026.12.20 09:00:00</td><td>3000002</td><td>EURUSD</td><td>buy</td><td>in</td><td>1.00</td>
+        <td>1.08000</td><td>4000002</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td><td>10 000.00</td><td>Entry</td>
+      </tr>
+      <tr>
+        <td>2026.12.20 11:00:00</td><td>3000003</td><td>EURUSD</td><td>sell</td><td>out</td><td>1.00</td>
+        <td>1.08500</td><td>4000003</td><td>0.00</td><td>0.00</td><td>0.00</td><td>500.00</td><td>10 500.00</td><td>Exit</td>
+      </tr>
+    </table></body></html>`;
+    const parsed = parseMT5HTMLReport(html);
+    const balDeal = parsed.deals.find((d) => d.type === 'balance');
+    assert.ok(balDeal, 'Balance deal with colspan must be parsed');
+    assert.equal(balDeal.profit, 10000);
+    assert.equal(balDeal.balance, 10000);
+    const conv = parseAndConvertMT5Report(html, [], 'acc-unit-colspan');
+    assert.equal(conv.summary.deposits, 10000);
+    assert.equal(conv.accountPatch.balance, 10500);
   });
 }
 
@@ -674,6 +1014,23 @@ async function runHttpTests() {
 
       const sseEvt = await sse.waitForEvent('mt5_sync', 4000);
       assert.ok(sseEvt, 'Expected SSE mt5_sync event');
+
+      const stateRes = await fetch(`${BASE_URL}/api/state`);
+      assert.equal(stateRes.status, 200);
+      const state = await stateRes.json();
+      const closedGold = (state.trades || []).find(
+        (t) => t.accountId === accountId && String(t.mt5PositionId) === '993001'
+      );
+      const openEur = (state.trades || []).find(
+        (t) => t.accountId === accountId && String(t.mt5PositionId) === '993002'
+      );
+      assert.ok(closedGold && openEur, 'Synced demo trades must exist in /api/state');
+      assert.equal(closedGold.isDemo, true, 'Demo MT5 trade must be tagged isDemo: true');
+      assert.equal(closedGold.grossPnl, 600);
+      assert.equal(closedGold.commissions, 7);
+      assert.equal(closedGold.netPnl, 593);
+      assert.equal(openEur.isDemo, true, 'Open demo MT5 trade must be tagged isDemo: true');
+      assert.equal(openEur.status, 'Open');
     });
 
     await test('POST /api/mt5/sync duplicate resend -> skipped=2, imported=0', async () => {
@@ -741,6 +1098,7 @@ async function runHttpTests() {
             currency: 'USD',
             balance: 10889.5,
             equity: 10889.5,
+            tradeMode: 'demo',
           },
           positions: [],
           deals: [...syncDeals, closingDeal],
@@ -760,27 +1118,46 @@ async function runHttpTests() {
       );
       assert.ok(transitioned, 'Transitioned trade must exist in /api/state');
       assert.equal(transitioned.status, 'Win');
+      assert.equal(transitioned.isDemo, true, 'Transitioned demo trade must remain isDemo: true');
+      assert.equal(transitioned.grossPnl, 300);
+      assert.equal(transitioned.commissions, 7);
       assert.equal(transitioned.netPnl, 293);
     });
 
     await test('POST /api/mt5/import-report accepts base64 UTF-16 LE HTML report', async () => {
       const buf = encodeUtf16LeWithBom(buildRealisticMt5Html());
+      const payload = JSON.stringify({
+        connectionId,
+        accountId,
+        accountName: 'E2E Test MT5 Account',
+        broker: 'IC Markets Test',
+        contentBase64: buf.toString('base64'),
+        hideDemoTrades: false,
+      });
       const res = await fetch(`${BASE_URL}/api/mt5/import-report`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          connectionId,
-          accountId,
-          accountName: 'E2E Test MT5 Account',
-          broker: 'IC Markets Test',
-          contentBase64: buf.toString('base64'),
-          hideDemoTrades: false,
-        }),
+        body: payload,
       });
       assert.equal(res.status, 200);
       const data = await res.json();
       assert.equal(data.ok, true);
-      assert.ok(data.newTradesCount >= 4, `Expected >= 4 imported trades, got ${JSON.stringify(data)}`);
+      assert.equal(data.newTradesCount, 5, `Expected exactly 5 imported trades (4 closed + 1 open), got ${JSON.stringify(data)}`);
+      assert.equal(data.updatedTradesCount, 0);
+      assert.equal(data.openPositionsCount, 1);
+
+      // Second identical import must be idempotent
+      const res2 = await fetch(`${BASE_URL}/api/mt5/import-report`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+      });
+      assert.equal(res2.status, 200);
+      const data2 = await res2.json();
+      assert.equal(data2.ok, true);
+      assert.equal(data2.newTradesCount, 0, `Expected 0 new trades on re-import, got ${JSON.stringify(data2)}`);
+      assert.equal(data2.updatedTradesCount, 0, `Expected 0 updated trades on re-import, got ${JSON.stringify(data2)}`);
+      assert.equal(data2.skipped, 5, `Expected skipped=5 on re-import, got ${JSON.stringify(data2)}`);
     });
 
     await test('GET /api/mt5/downloads/* serves allowlisted files and blocks traversal', async () => {

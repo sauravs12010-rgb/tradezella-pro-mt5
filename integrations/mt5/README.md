@@ -64,7 +64,7 @@ Zero DLLs. Uses MT5's native `WebRequest()` to push your account snapshot, open 
    - Deals Synced (`+imported / upd / skip`)
    - Open Positions count
 
-> **Note:** On startup the EA sends your full lookback history in chunks, pushes live updates on every `TRADE_TRANSACTION_DEAL_ADD` event, and sends periodic heartbeats + open positions snapshots every `InpSyncIntervalSec` seconds.
+> **Note:** On startup the EA sends your full lookback history grouped by `positionId` in batches (keeping every position's `in`/`out`/partial/`inout` deals in the same request). On incremental 7-day deal syncs (`TRADE_TRANSACTION_DEAL_ADD`), it automatically fetches full position deal history via `HistorySelectByPosition()` for touched and open positions so trades held longer than 7 days never send orphan exit deals. Syncing is skipped whenever `ACCOUNT_LOGIN <= 0` or the terminal is disconnected.
 
 ---
 
@@ -125,7 +125,7 @@ $env:MT5_PATH = "C:\Program Files\MetaTrader 5\terminal64.exe"  # optional
 python mt5_local_sync.py --url https://your-app.cloud.run/api/mt5/sync --key tz_mt5_...
 ```
 
-> **Note:** The official `MetaTrader5` Python package is Windows-only. On Linux/macOS, use **Method 1 (EA)** or **Method 2 (Report Upload)**.
+> **Note:** Provide **all three** of `MT5_LOGIN`, `MT5_PASSWORD`, and `MT5_SERVER` together, or leave all three unset to attach to the already logged-in terminal (partial credentials fail closed and exit). The official `MetaTrader5` Python package is Windows-only; on Linux/macOS, use **Method 1 (EA)** or **Method 2 (Report Upload)**.
 
 ---
 
@@ -157,6 +157,12 @@ Both `TradeZellaBridge.mq5` and `mt5_local_sync.py` send `POST /api/mt5/sync` wi
 }
 ```
 
+### Account Currency Behavior
+TradeZella Pro's trading accounts support **`USD`**, **`INR`**, **`EUR`**, and **`GBP`**. If your MT5 account uses another deposit currency (such as `AUD`, `CAD`, `CHF`, `JPY`, `NZD`, `SGD`, `USC`, etc.):
+- The MT5 **connection metadata** preserves the raw broker-reported currency code returned by your terminal/report.
+- The synced TradeZella **trading account** falls back to **`USD`** for display/formatting.
+- **No automatic FX conversion** is performed — balance, equity, profit, commission, and swap values are stored verbatim in your broker's native account currency units.
+
 ### Quick Endpoint Check with `curl`
 ```bash
 curl -X POST http://127.0.0.1:8080/api/mt5/sync \
@@ -174,11 +180,13 @@ Expected response: `{"ok":true,...}` (HTTP `200`). If the key is wrong or missin
 | Issue | Cause | Fix |
 | --- | --- | --- |
 | **EA logs `ERROR 4014`** | URL not whitelisted in MT5 | **Tools → Options → Expert Advisors → Allow WebRequest for listed URL**, add the base origin (e.g. `http://127.0.0.1:8080` or `https://your-app.cloud.run`), restart EA. |
-| **EA / Python returns `HTTP 401`** | Invalid, empty, or rotated Sync API Key | Re-copy or rotate your key in **Settings → MT5 Live Sync** and update `InpApiKey` / `--key`. |
+| **EA / Python returns `HTTP 401` or `403`** | Invalid, empty, or rotated Sync API Key | Re-copy or rotate your key in **Settings → MT5 Live Sync** and update `InpApiKey` / `--key`. The Python bridge stops cleanly after persistent 401/403 errors. |
 | **EA logs `ERROR 5200 / 5201 / 5203`** | Server unreachable or firewall/TLS issue | Confirm `server.js` is running, verify port/HTTPS scheme, and test the URL with `curl` above. |
-| **Chart shows `Config Needed: Set InpApiKey`** | `InpApiKey` is blank | Press **F7** on the MT5 chart → **Inputs** → paste your `tz_mt5_...` key. |
-| **Dashboard stays on `Waiting for EA`** | No heartbeat received yet | Check the MT5 **Experts** tab (`Ctrl+T`) for `[TradeZellaBridge]` log messages. Ensure **Algo Trading** is allowed and the EA shows a live cap icon. |
-| **SL / TP or Initial R missing on some deals** | Broker didn't attach SL/TP on closing order | The bridge caches `ORDER_SL` / `ORDER_TP` from history orders and passes them with entry deals. Ensure `InpLookbackDays` covers the opening order date. |
+| **Chart shows `Config Needed: Set InpApiKey`** | `InpApiKey` is blank | Press **F7** on the MT5 chart → **Inputs** → paste your `tz_mt5_...` key. Leading/trailing spaces are trimmed automatically. |
+| **Dashboard stays on `Waiting for EA`** | No heartbeat received yet | Check the MT5 **Experts** tab (`Ctrl+T`) for `[TradeZellaBridge]` log messages. Ensure the terminal is logged in and connected (`TERMINAL_CONNECTED`), **Algo Trading** is allowed, and the EA shows a live cap icon. |
+| **SL / TP or Initial R missing on some deals** | Broker didn't attach SL/TP on closing order, or opening order is older than `InpLookbackDays` | Both bridges cache `ORDER_SL` / `ORDER_TP` from history orders (including per-position history on incremental syncs). If an opening order predates your initial sync window, set `InpLookbackDays = 0` (or `--lookback-days 0`) once to backfill all available history. |
 | **Python says `MetaTrader5 package not installed`** | Running on Linux/macOS or missing pip package | Run on 64-bit Windows with `pip install MetaTrader5`, or use `TradeZellaBridge.mq5` / Report Upload. |
+| **Python exits with `Partial MT5_LOGIN/MT5_PASSWORD/MT5_SERVER`** | Only 1 or 2 of the optional auto-login env vars were set | Set all three (`MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`), or unset all three to attach to the logged-in terminal. |
 | **Remote browser can't reach `127.0.0.1:8080`** | TradeZella runs on a different machine than MT5 | Use your publicly reachable TradeZella URL (e.g. `https://<service>.cloud.run/api/mt5/sync`) or an HTTPS tunnel, and whitelist that origin in MT5. |
-| **Partial closes or reversals look split** | History window too short for opening leg | Set `InpLookbackDays = 0` (or `--lookback-days 0`) once to backfill full position history. Duplicate tickets are automatically skipped. |
+| **Partial closes, reversals, or positions held > 7 days look split** | Missing opening leg from an older import, or broker archived/purged older history | Both bridges automatically fetch full position history (`HistorySelectByPosition` / `history_deals_get(position=...)`) for every touched and open position on incremental 7-day syncs and group all deals for a `positionId` into one HTTP batch. If an opening leg is still missing (e.g. from an earlier partial report or a trade closed long before your initial window), set `InpLookbackDays = 0` (or `--lookback-days 0`) once to backfill full available position history. Duplicate tickets are skipped automatically. |
+| **Non-`USD`/`INR`/`EUR`/`GBP` account shows `USD`** | Journal trading accounts only support `USD`, `INR`, `EUR`, and `GBP` | Expected fallback behavior. The MT5 connection retains your broker's currency code, while numeric balances and P&L stay in the broker's native currency units without FX conversion. |

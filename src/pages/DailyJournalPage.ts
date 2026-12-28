@@ -76,8 +76,12 @@ const openTradesDates = new Set<string>();
 const openEditorDates = new Set<string>();
 let defaultsInitialized = false;
 let lastConsumedSelectedDate: string | null = null;
-let calYear = 2026;
-let calMonth = 11; // Dec 2026
+function getTodayDateKey(): string {
+  return toDateKey(new Date().toISOString());
+}
+const [initCalYear, initCalMonth] = getTodayDateKey().split('-').map(Number);
+let calYear = initCalYear || new Date().getFullYear();
+let calMonth = initCalMonth ? initCalMonth - 1 : new Date().getMonth();
 
 function getJournalEntryMap(): Map<string, DailyJournalEntry> {
   const map = new Map<string, DailyJournalEntry>();
@@ -254,11 +258,55 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
   const chartHandles: ChartHandle[] = [];
   const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
   let disposed = false;
+  let cancelSearchDebounce: (() => void) | null = null;
+  let pendingReflectionTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingReflectionDate: string | null = null;
+  let flushPendingReflectionFn: (() => void) | null = null;
 
   const cleanupCharts = () => {
     while (chartHandles.length > 0) {
       chartHandles.pop()?.destroy();
     }
+  };
+
+  const cancelPending = (date?: string) => {
+    if (date !== undefined && pendingReflectionDate !== date) return;
+    if (pendingReflectionTimer !== null) {
+      clearTimeout(pendingReflectionTimer);
+      pendingReflectionTimer = null;
+    }
+    pendingReflectionDate = null;
+    flushPendingReflectionFn = null;
+  };
+
+  const flushPending = () => {
+    if (pendingReflectionTimer !== null) {
+      clearTimeout(pendingReflectionTimer);
+      pendingReflectionTimer = null;
+    }
+    const fn = flushPendingReflectionFn;
+    pendingReflectionDate = null;
+    flushPendingReflectionFn = null;
+    if (fn) {
+      fn();
+    }
+  };
+
+  const scheduleReflectionSave = (date: string, fn: () => void, ms = 400) => {
+    if (pendingReflectionDate && pendingReflectionDate !== date) {
+      flushPending();
+      if (disposed) return;
+    } else {
+      cancelPending();
+    }
+    pendingReflectionDate = date;
+    flushPendingReflectionFn = fn;
+    pendingReflectionTimer = setTimeout(() => {
+      pendingReflectionTimer = null;
+      pendingReflectionDate = null;
+      flushPendingReflectionFn = null;
+      if (!disposed) fn();
+    }, ms);
   };
 
   const trackTimeout = (fn: () => void, ms: number) => {
@@ -270,7 +318,9 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
   };
 
   const openLogDayNoteModal = (prefillDate?: string) => {
-    const defaultDate = prefillDate ?? '2026-12-22';
+    flushPending();
+    if (disposed) return;
+    const defaultDate = prefillDate ?? getTodayDateKey();
     const existing = getJournalEntryMap().get(defaultDate);
 
     const dateInput = h('input', {
@@ -298,7 +348,7 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
       ...[5, 4, 3, 2, 1].map((r) =>
         h(
           'option',
-          { value: String(r), selected: (existing?.rating ?? 4) === r },
+          { value: String(r), selected: (existing?.rating ?? 3) === r },
           `${'★'.repeat(r)}${'☆'.repeat(5 - r)} (${r}/5)`,
         ),
       ),
@@ -337,6 +387,14 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
         postReview.value = e.postMarketReview;
         lessonsInput.value = e.lessons;
         reviewedCheck.checked = e.reviewed;
+      } else {
+        moodSelect.value = 'Focused';
+        biasSelect.value = 'Neutral';
+        ratingSelect.value = '3';
+        prePlan.value = '';
+        postReview.value = '';
+        lessonsInput.value = '';
+        reviewedCheck.checked = false;
       }
     });
 
@@ -378,6 +436,14 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
                 toast('Please select a date.', 'warning');
                 return;
               }
+              if (pendingReflectionDate === targetDate) {
+                cancelPending(targetDate);
+              } else {
+                flushPending();
+              }
+              expandedDates.add(targetDate);
+              openEditorDates.add(targetDate);
+              handle.close();
               ensureAndUpdateJournalEntry(targetDate, (entry) => {
                 entry.mood = moodSelect.value;
                 entry.marketBias = biasSelect.value as MarketBias;
@@ -387,12 +453,8 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
                 entry.lessons = lessonsInput.value;
                 entry.reviewed = reviewedCheck.checked;
               });
-              expandedDates.add(targetDate);
-              openEditorDates.add(targetDate);
-              handle.close();
               toast(`Saved journal note for ${formatDate(targetDate, 'weekday')}`, 'success');
               updateUI({ selectedJournalDate: targetDate });
-              render();
             },
           },
           icon('save', 15),
@@ -403,6 +465,11 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
   };
 
   const render = () => {
+    if (disposed) return;
+    flushPending();
+    if (disposed) return;
+    cancelSearchDebounce?.();
+    cancelSearchDebounce = null;
     cleanupCharts();
     container.innerHTML = '';
 
@@ -410,6 +477,10 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
     const ui = getUI();
     const currency = state.settings.currency;
     const viewMode = state.settings.privacyMode ? 'privacy' : state.settings.defaultViewMode;
+    const aggregateViewMode =
+      viewMode === 'ticks' || viewMode === 'pips' || viewMode === 'points'
+        ? 'dollars'
+        : viewMode;
     const initialBalance = getActiveAccountInitialBalance();
     const trades = getFilteredTrades(false);
     const journalMap = getJournalEntryMap();
@@ -537,7 +608,7 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
 
     // Summary KPI strip (5 compact metrics)
     const fmtPnl = (val: number, signed = true) =>
-      formatDisplayMetric(val, viewMode, { signed, initialBalance });
+      formatDisplayMetric(val, aggregateViewMode, { signed, initialBalance });
     const kpiStrip = h(
       'div',
       { className: 'dashboard-kpi-grid-5' },
@@ -564,9 +635,11 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
       style: { minWidth: '220px' },
     }) as HTMLInputElement;
     const applySearch = debounce(() => {
+      if (disposed) return;
       searchQuery = searchInput.value;
       renderFeedOnly();
     }, 180);
+    cancelSearchDebounce = () => applySearch.cancel();
     searchInput.addEventListener('input', applySearch);
 
     const filterDef: { id: JournalFilter; label: string; count: number }[] = [
@@ -625,6 +698,9 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
     );
 
     const renderFeedOnly = () => {
+      if (disposed) return;
+      flushPending();
+      if (disposed) return;
       cleanupCharts();
       feedCol.innerHTML = '';
 
@@ -715,6 +791,8 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
           title: 'Toggle reviewed status',
           onClick: (e: Event) => {
             e.stopPropagation();
+            flushPending();
+            if (disposed) return;
             const nextVal = !day.reviewed;
             ensureAndUpdateJournalEntry(day.date, (entry) => {
               entry.reviewed = nextVal;
@@ -723,7 +801,6 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
               nextVal ? `${formatDate(day.date, 'short')} marked as reviewed` : `${formatDate(day.date, 'short')} marked unreviewed`,
               'info',
             );
-            render();
           },
         },
         icon(day.reviewed ? 'check-circle' : 'circle', 12),
@@ -797,6 +874,7 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
               title: 'Open in Notebook',
               onClick: (e: Event) => {
                 e.stopPropagation();
+                flushPending();
                 openOrCreateDailyNotebook(day.date);
               },
             },
@@ -912,7 +990,7 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
           showGrid: true,
           showZeroLine: true,
           valueFormatter: (v) =>
-            formatDisplayMetric(v, viewMode === 'percentage' ? 'dollars' : viewMode, {
+            formatDisplayMetric(v, aggregateViewMode === 'percentage' ? 'dollars' : aggregateViewMode, {
               signed: true,
               initialBalance,
             }),
@@ -933,7 +1011,7 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
           buildStatCell('Winners / Losers', `${day.winCount}W / ${day.lossCount}L`),
           buildStatCell(
             'Gross P&L',
-            formatDisplayMetric(day.grossPnl, viewMode, { signed: true, initialBalance }),
+            formatDisplayMetric(day.grossPnl, aggregateViewMode, { signed: true, initialBalance }),
             day.grossPnl >= 0 ? 'var(--profit-strong)' : 'var(--loss-strong)',
           ),
           buildStatCell('Win %', formatPercent(day.winRate, 1), day.winRate >= 50 ? 'var(--profit-strong)' : 'var(--text-primary)'),
@@ -942,7 +1020,7 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
           buildStatCell('Profit Factor', formatProfitFactor(day.profitFactor)),
           buildStatCell(
             'Expectancy',
-            formatDisplayMetric(day.expectancy, viewMode, { signed: true, initialBalance }),
+            formatDisplayMetric(day.expectancy, aggregateViewMode, { signed: true, initialBalance }),
             day.expectancy >= 0 ? 'var(--profit-strong)' : 'var(--loss-strong)',
           ),
         );
@@ -1162,6 +1240,7 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
       }) as HTMLTextAreaElement;
 
       const persistFields = () => {
+        cancelPending(day.date);
         ensureAndUpdateJournalEntry(day.date, (target) => {
           target.preMarketPlan = preInput.value;
           target.postMarketReview = postInput.value;
@@ -1170,14 +1249,10 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
         setSaved();
       };
 
-      const debouncedSave = debounce(() => {
-        if (!disposed) persistFields();
-      }, 400);
-
       for (const ta of [preInput, postInput, lessonsInput]) {
         ta.addEventListener('input', () => {
           setSaving();
-          debouncedSave();
+          scheduleReflectionSave(day.date, persistFields, 400);
         });
       }
 
@@ -1194,9 +1269,12 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
                 className: clsx('tz-chip', activeMood === m && 'tz-chip-active'),
                 style: { height: '26px', fontSize: '11px' },
                 onClick: () => {
+                  flushPending();
+                  if (disposed) return;
                   ensureAndUpdateJournalEntry(day.date, (t) => {
                     t.mood = m;
                   });
+                  if (disposed) return;
                   drawMoodChips(m);
                   setSaved();
                 },
@@ -1220,9 +1298,12 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
                 className: clsx('tz-chip', activeBias === b && 'tz-chip-active'),
                 style: { height: '26px', fontSize: '11px' },
                 onClick: () => {
+                  flushPending();
+                  if (disposed) return;
                   ensureAndUpdateJournalEntry(day.date, (t) => {
                     t.marketBias = b;
                   });
+                  if (disposed) return;
                   drawBiasChips(b);
                   setSaved();
                 },
@@ -1271,9 +1352,12 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
                     'aria-label': `Remove ${rule}`,
                     style: { marginLeft: '4px', cursor: 'pointer' },
                     onClick: () => {
+                      flushPending();
+                      if (disposed) return;
                       ensureAndUpdateJournalEntry(day.date, (t) => {
                         t[key] = t[key].filter((x) => x !== rule);
                       });
+                      if (disposed) return;
                       drawChips();
                       setSaved();
                     },
@@ -1293,9 +1377,12 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
                   className: 'tz-chip',
                   style: { height: '24px', fontSize: '11px', borderStyle: 'dashed' },
                   onClick: () => {
+                    flushPending();
+                    if (disposed) return;
                     ensureAndUpdateJournalEntry(day.date, (t) => {
                       if (!t[key].includes(p)) t[key].push(p);
                     });
+                    if (disposed) return;
                     drawChips();
                     setSaved();
                   },
@@ -1309,9 +1396,12 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
         const addCustom = () => {
           const val = addInput.value.trim();
           if (!val) return;
+          flushPending();
+          if (disposed) return;
           ensureAndUpdateJournalEntry(day.date, (t) => {
             if (!t[key].includes(val)) t[key].push(val);
           });
+          if (disposed) return;
           addInput.value = '';
           drawChips();
           setSaved();
@@ -1403,7 +1493,7 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
     // Build sticky right mini calendar sidebar
     const renderMiniCalendar = () => {
       sideCol.innerHTML = '';
-      const calData = buildCalendarMonth(trades, calYear, calMonth, state.journalEntries, '2026-12-22');
+      const calData = buildCalendarMonth(trades, calYear, calMonth, state.journalEntries, getTodayDateKey());
 
       const calCard = h('div', { className: 'tz-card' });
       calCard.appendChild(
@@ -1497,7 +1587,7 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
               {
                 type: 'button',
                 title: cell.tradeCount > 0
-                  ? `${cell.date}: ${formatDisplayMetric(cell.netPnl, viewMode, { signed: true, initialBalance })} (${cell.tradeCount} trades)`
+                  ? `${cell.date}: ${formatDisplayMetric(cell.netPnl, aggregateViewMode, { signed: true, initialBalance })} (${cell.tradeCount} trades)`
                   : cell.hasJournal
                     ? `${cell.date}: Journal note`
                     : cell.date,
@@ -1518,11 +1608,16 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
                   boxShadow: cell.isToday ? '0 0 0 2px var(--brand)' : 'none',
                 },
                 onClick: () => {
-                  const target = document.getElementById(`journal-day-${cell.date}`);
-                  if (target) {
+                  const exists = allDays.some((d) => d.date === cell.date);
+                  if (exists) {
+                    if (!document.getElementById(`journal-day-${cell.date}`)) {
+                      journalFilter = 'all';
+                      searchQuery = '';
+                    }
                     expandedDates.add(cell.date);
                     render();
                     requestAnimationFrame(() => {
+                      if (disposed) return;
                       document.getElementById(`journal-day-${cell.date}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                     });
                   } else {
@@ -1551,7 +1646,7 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
               className: 'font-bold num',
               style: { color: calData.monthTotalPnl >= 0 ? 'var(--profit-strong)' : 'var(--loss-strong)' },
             },
-            formatDisplayMetric(calData.monthTotalPnl, viewMode, { signed: true, initialBalance }),
+            formatDisplayMetric(calData.monthTotalPnl, aggregateViewMode, { signed: true, initialBalance }),
           ),
         ),
       );
@@ -1610,6 +1705,7 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
     if (scrollTargetDate) {
       const targetId = `journal-day-${scrollTargetDate}`;
       requestAnimationFrame(() => {
+        if (disposed) return;
         document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       });
     }
@@ -1618,10 +1714,15 @@ export function renderDailyJournalPage(container: HTMLElement): () => void {
   render();
 
   return () => {
+    cancelSearchDebounce?.();
+    cancelSearchDebounce = null;
+    flushPending();
+    cancelPending();
     disposed = true;
     cleanupCharts();
     for (const tid of pendingTimers) clearTimeout(tid);
     pendingTimers.clear();
+    lastConsumedSelectedDate = null;
   };
 }
 

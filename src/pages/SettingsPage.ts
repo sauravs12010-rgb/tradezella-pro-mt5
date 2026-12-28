@@ -21,10 +21,13 @@ import {
   getSyncStatus,
   getUI,
   type MT5ConnectionSummary,
+  normalizeState,
   openImportModal,
   refreshMT5Connections,
   reloadStateFromServer,
   resetDemoData,
+  setViewMode,
+  togglePrivacyMode,
   updateState,
   updateUI,
 } from '../lib/store';
@@ -53,23 +56,107 @@ const DEFAULT_SIDEBAR_ORDER = [
   'settings',
 ];
 
+const SIDEBAR_SECTIONS: { title: string; keys: string[] }[] = [
+  {
+    title: 'Tracking & Journal',
+    keys: ['home', 'dashboard', 'daily-journal', 'trades', 'notebook', 'reports', 'playbooks'],
+  },
+  {
+    title: 'Labs & AI',
+    keys: ['backtesting', 'replay', 'zella-ai'],
+  },
+  {
+    title: 'Growth & System',
+    keys: ['prop-firms', 'spaces', 'settings'],
+  },
+];
+
 const SIDEBAR_META: Record<string, { label: string; ic: string }> = {
-  home: { label: 'Home (Start My Day)', ic: 'home' },
+  home: { label: 'Start My Day (Home)', ic: 'home' },
   dashboard: { label: 'Dashboard', ic: 'dashboard' },
   'daily-journal': { label: 'Daily Journal', ic: 'calendar' },
   trades: { label: 'Trades Log', ic: 'list' },
   notebook: { label: 'Notebook', ic: 'book-open' },
   reports: { label: 'Reports & Analytics', ic: 'bar-chart-3' },
-  playbooks: { label: 'Playbooks', ic: 'layers' },
+  playbooks: { label: 'Playbooks', ic: 'target' },
   backtesting: { label: 'Backtesting Studio', ic: 'candlestick' },
   replay: { label: 'Trade Replay', ic: 'replay' },
-  'zella-ai': { label: 'Zella AI & Agents', ic: 'sparkles' },
-  'prop-firms': { label: 'PropFirm Sync', ic: 'shield' },
-  spaces: { label: 'Spaces & Mentor', ic: 'users' },
-  mentor: { label: 'Mentor Mode', ic: 'graduation-cap' },
-  resources: { label: 'Resources & Tools', ic: 'compass' },
-  settings: { label: 'Settings', ic: 'settings' },
+  'zella-ai': { label: 'Zella AI & AI Agents', ic: 'sparkles' },
+  'prop-firms': { label: 'Prop Firm Sync', ic: 'trophy' },
+  spaces: { label: 'Spaces & Mentor Mode', ic: 'users' },
+  settings: { label: 'Resources & Settings', ic: 'settings' },
 };
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function safeHexColor(color: string | undefined, fallback = '#5B4AF6'): string {
+  return color && HEX_COLOR_RE.test(color.trim()) ? color.trim() : fallback;
+}
+
+function escapePosixSingleQuote(value: string): string {
+  return value.replace(/'/g, "'\\''");
+}
+
+function stripUnsafeKeys(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(stripUnsafeKeys);
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (UNSAFE_OBJECT_KEYS.has(key)) continue;
+      out[key] = stripUnsafeKeys(val);
+    }
+    return out;
+  }
+  return value;
+}
+
+function toUsd(amount: number, currency: CurrencyCode = 'USD'): number {
+  if (!Number.isFinite(amount)) return 0;
+  const rate = CURRENCY_META[currency]?.rateFromUsd || 1;
+  return rate > 0 ? amount / rate : amount;
+}
+
+function formatNativeCurrency(
+  amount: number,
+  currency: CurrencyCode = 'USD',
+  options: { compact?: boolean; signed?: boolean; decimals?: number; privacy?: boolean } = {},
+): string {
+  if (options.privacy) return '••••';
+  const meta = CURRENCY_META[currency] ?? CURRENCY_META.USD;
+  const clean = Math.abs(amount) < 1e-9 ? 0 : Number.isFinite(amount) ? amount : 0;
+  const absVal = Math.abs(clean);
+  const sign = clean < 0 ? '-' : options.signed && clean > 0 ? '+' : '';
+
+  if (options.compact) {
+    let mag: string;
+    if (currency === 'INR') {
+      if (absVal >= 1e7) mag = `${(absVal / 1e7).toFixed(2)}Cr`;
+      else if (absVal >= 1e5) mag = `${(absVal / 1e5).toFixed(2)}L`;
+      else if (absVal >= 1e3) mag = `${(absVal / 1e3).toFixed(1)}K`;
+      else mag = absVal.toFixed(absVal >= 100 ? 0 : 2);
+    } else if (absVal >= 1e9) {
+      mag = `${(absVal / 1e9).toFixed(2)}B`;
+    } else if (absVal >= 1e6) {
+      mag = `${(absVal / 1e6).toFixed(2)}M`;
+    } else if (absVal >= 1e3) {
+      const k = absVal / 1e3;
+      mag = `${k >= 100 ? k.toFixed(0) : k.toFixed(1)}K`;
+    } else {
+      mag = absVal.toFixed(absVal >= 100 ? 0 : 2);
+    }
+    return `${sign}${meta.symbol}${mag}`;
+  }
+
+  const decimals = options.decimals ?? (absVal >= 10000 ? 0 : 2);
+  const formatted = new Intl.NumberFormat(meta.locale, {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  }).format(absVal);
+  return `${sign}${meta.symbol}${formatted}`;
+}
 
 const COLOR_SWATCHES = ['#5B4AF6', '#10B981', '#0EA5E9', '#F59E0B', '#EF4444', '#8B5CF6', '#EC4899', '#64748B'];
 const ACCOUNT_TYPES: AccountType[] = ['Live', 'Funded', 'Evaluation', 'Demo', 'Backtest'];
@@ -96,18 +183,20 @@ const DEFAULT_MISTAKES = [
 ];
 
 function loadMistakes(): string[] {
-  const fromTrades = new Set<string>(DEFAULT_MISTAKES);
-  for (const t of getState().trades) {
-    for (const m of t.mistakes) fromTrades.add(m);
-  }
   try {
     const raw = localStorage.getItem(MISTAKES_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as string[];
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    if (raw !== null) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed.filter((m): m is string => typeof m === 'string' && m.trim().length > 0);
+      }
     }
   } catch {
     // ignore
+  }
+  const fromTrades = new Set<string>(DEFAULT_MISTAKES);
+  for (const t of getState().trades) {
+    for (const m of t.mistakes) fromTrades.add(m);
   }
   return [...fromTrades];
 }
@@ -143,6 +232,7 @@ export function renderSettingsPage(container: HTMLElement): () => void {
     activeTab = uiTab;
   }
 
+  let disposed = false;
   let mistakes = loadMistakes();
 
   const setTab = (tab: SettingsTab) => {
@@ -253,6 +343,7 @@ export function renderSettingsPage(container: HTMLElement): () => void {
                 return;
               }
               const payload: TradingAccount = {
+                ...(existing ?? {}),
                 id: existing?.id ?? `acc-${Date.now()}`,
                 name,
                 broker: brokerIn.value.trim() || 'Manual Broker',
@@ -264,8 +355,12 @@ export function renderSettingsPage(container: HTMLElement): () => void {
                 propFirm: (propSel.value || undefined) as PropFirmName | undefined,
                 color: pickedColor,
                 accountNumber: acctNumIn.value.trim() || undefined,
-                lastSyncedAt: existing?.lastSyncedAt ?? new Date().toISOString(),
               };
+              if (existing?.lastSyncedAt) {
+                payload.lastSyncedAt = existing.lastSyncedAt;
+              } else {
+                delete payload.lastSyncedAt;
+              }
               updateState((s) => {
                 if (isEdit) {
                   const idx = s.accounts.findIndex((a) => a.id === existing!.id);
@@ -294,7 +389,10 @@ export function renderSettingsPage(container: HTMLElement): () => void {
     }
 
     const activeCount = state.accounts.filter((a) => !a.archived).length;
-    const totalEquity = state.accounts.filter((a) => !a.archived).reduce((s, a) => s + a.balance, 0);
+    const totalEquityUsd = state.accounts
+      .filter((a) => !a.archived)
+      .reduce((s, a) => s + toUsd(a.balance, a.currency), 0);
+    const mt5LinkedIds = new Set(getMT5Connections().map((c) => c.accountId));
 
     return h(
       'div',
@@ -310,14 +408,14 @@ export function renderSettingsPage(container: HTMLElement): () => void {
             justifyContent: 'space-between',
             width: '100%',
             gap: '12px',
-            flexWrap: 'nowrap',
+            flexWrap: 'wrap',
           },
         },
         h(
           'div',
-          { className: 'flex items-center gap-5 min-w-0', style: { flexWrap: 'nowrap' } },
+          { className: 'flex items-center gap-5 min-w-0', style: { flexWrap: 'wrap' } },
           h('div', { className: 'flex-col shrink-0' }, h('span', { className: 'text-2xs uppercase text-muted font-bold nowrap' }, 'Active Accounts'), h('span', { className: 'text-xl font-bold num nowrap' }, `${activeCount} / ${state.accounts.length}`)),
-          h('div', { className: 'flex-col min-w-0' }, h('span', { className: 'text-2xs uppercase text-muted font-bold nowrap' }, 'Combined Balance'), h('span', { className: 'text-xl font-bold num text-profit nowrap' }, formatCurrency(totalEquity, cur, { compact: true, privacy }))),
+          h('div', { className: 'flex-col min-w-0' }, h('span', { className: 'text-2xs uppercase text-muted font-bold nowrap' }, 'Combined Balance'), h('span', { className: 'text-xl font-bold num text-profit nowrap' }, formatCurrency(totalEquityUsd, cur, { compact: true, privacy }))),
         ),
         h(
           'button',
@@ -358,6 +456,13 @@ export function renderSettingsPage(container: HTMLElement): () => void {
             null,
             ...state.accounts.map((acc) => {
               const linkedCount = tradeCounts.get(acc.id) ?? 0;
+              const isMt5Linked = mt5LinkedIds.has(acc.id);
+              const deleteBlocked = linkedCount > 0 || isMt5Linked;
+              const deleteReason = isMt5Linked
+                ? 'Cannot delete: account is linked to an active MT5 bridge connection'
+                : linkedCount > 0
+                  ? `Cannot delete: ${linkedCount} linked trades exist`
+                  : 'Delete unused account';
               return h(
                 'tr',
                 { style: { opacity: acc.archived ? '0.62' : '1' } },
@@ -378,8 +483,8 @@ export function renderSettingsPage(container: HTMLElement): () => void {
                 ),
                 h('td', { className: 'text-secondary text-xs', style: { padding: '9px 8px' } }, acc.broker),
                 h('td', { style: { padding: '9px 8px' } }, h('span', { className: clsx('tz-badge', acc.type === 'Funded' ? 'tz-badge-win' : acc.type === 'Evaluation' ? 'tz-badge-brand' : 'tz-badge-neutral') }, acc.type)),
-                h('td', { className: 'text-right num text-muted nowrap', style: { padding: '9px 8px' } }, formatCurrency(acc.initialBalance, acc.currency, { privacy, compact: true })),
-                h('td', { className: 'text-right num font-bold nowrap', style: { padding: '9px 8px' } }, formatCurrency(acc.balance, acc.currency, { privacy })),
+                h('td', { className: 'text-right num text-muted nowrap', style: { padding: '9px 8px' } }, formatNativeCurrency(acc.initialBalance, acc.currency, { privacy, compact: true })),
+                h('td', { className: 'text-right num font-bold nowrap', style: { padding: '9px 8px' } }, formatNativeCurrency(acc.balance, acc.currency, { privacy })),
                 h('td', { className: 'text-right num text-muted', style: { padding: '9px 8px' } }, String(linkedCount)),
                 h('td', { style: { padding: '9px 8px' } }, h('span', { className: clsx('tz-badge', acc.archived ? 'tz-badge-neutral' : 'tz-badge-win tz-badge-dot') }, acc.archived ? 'Archived' : 'Active')),
                 h(
@@ -411,13 +516,37 @@ export function renderSettingsPage(container: HTMLElement): () => void {
                         type: 'button',
                         className: 'tz-btn tz-btn-ghost tz-btn-icon tz-btn-sm text-loss',
                         style: { width: '26px', height: '26px', flexShrink: '0' },
-                        disabled: linkedCount > 0,
-                        title: linkedCount > 0 ? `Cannot delete: ${linkedCount} linked trades exist` : 'Delete unused account',
+                        disabled: deleteBlocked,
+                        title: deleteReason,
                         onClick: () => {
-                          updateState((s) => {
-                            s.accounts = s.accounts.filter((a) => a.id !== acc.id);
+                          const confirmModal = mountModal({
+                            title: `Delete "${acc.name}"?`,
+                            subtitle: 'This permanently removes the account from your workspace.',
+                            size: 'sm',
+                            body: h('p', { className: 'text-sm text-secondary' }, 'No trades or MT5 bridge connections are linked to this account. Are you sure you want to delete it?'),
+                            footer: [
+                              h('button', { type: 'button', className: 'tz-btn tz-btn-secondary', onClick: () => confirmModal.close() }, 'Cancel'),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'tz-btn tz-btn-danger',
+                                  onClick: () => {
+                                    updateState((s) => {
+                                      s.accounts = s.accounts.filter((a) => a.id !== acc.id);
+                                      s.filters.accountIds = s.filters.accountIds.filter((id) => id !== acc.id);
+                                      if (s.settings.activeAccountId === acc.id) {
+                                        s.settings.activeAccountId = undefined;
+                                      }
+                                    });
+                                    toast(`Deleted unused account "${acc.name}"`, 'info');
+                                    confirmModal.close();
+                                  },
+                                },
+                                'Delete Account',
+                              ),
+                            ],
                           });
-                          toast(`Deleted unused account "${acc.name}"`, 'info');
                         },
                       },
                       icon('trash-2', 13),
@@ -440,7 +569,9 @@ export function renderSettingsPage(container: HTMLElement): () => void {
     // Trigger one guarded refresh when opening the tab (prevents notify() loop)
     if (Date.now() - lastMt5FetchAt > 5000) {
       lastMt5FetchAt = Date.now();
-      void refreshMT5Connections();
+      void refreshMT5Connections().then(() => {
+        if (!disposed && activeTab === 'mt5') renderContent();
+      });
     }
 
     const connections = getMT5Connections();
@@ -488,6 +619,7 @@ export function renderSettingsPage(container: HTMLElement): () => void {
         const newKey = data.apiKey ?? '';
         lastMt5FetchAt = Date.now();
         await refreshMT5Connections();
+        if (!disposed && activeTab === 'mt5') renderContent();
 
         const modal = mountModal({
           title: 'New MT5 Sync Key Generated',
@@ -530,11 +662,23 @@ export function renderSettingsPage(container: HTMLElement): () => void {
     };
 
     const openVerifyCurlModal = (conn: MT5ConnectionSummary) => {
+      const testPayload = JSON.stringify({
+        source: 'test',
+        isFinalBatch: true,
+        account: {
+          login: String(conn.login || '123456'),
+          currency: String(conn.currency || 'USD'),
+          balance: Number(conn.balance) || 0,
+          equity: Number(conn.equity) || 0,
+        },
+        positions: [],
+        deals: [],
+      });
       const curlCmd = [
-        `curl -X POST "${endpointUrl}" \\`,
-        `  -H "Content-Type: application/json" \\`,
-        `  -H "X-MT5-Key: <YOUR_SYNC_KEY>" \\`,
-        `  -d '{"source":"test","isFinalBatch":true,"account":{"login":"${conn.login || '123456'}","currency":"${conn.currency || 'USD'}","balance":${conn.balance || 0},"equity":${conn.equity || 0}},"positions":[],"deals":[]}'`,
+        `curl -X POST '${escapePosixSingleQuote(endpointUrl)}' \\`,
+        `  -H 'Content-Type: application/json' \\`,
+        `  -H 'X-MT5-Key: <YOUR_SYNC_KEY>' \\`,
+        `  -d '${escapePosixSingleQuote(testPayload)}'`,
       ].join('\n');
 
       const modal = mountModal({
@@ -625,6 +769,7 @@ export function renderSettingsPage(container: HTMLElement): () => void {
                   }
                   lastMt5FetchAt = Date.now();
                   await refreshMT5Connections();
+                  if (!disposed && activeTab === 'mt5') renderContent();
                   toast(`Disconnected "${conn.name}"${removeTrades ? ' and removed linked trades' : ''}.`, 'info');
                   modal.close();
                 } catch {
@@ -689,6 +834,7 @@ export function renderSettingsPage(container: HTMLElement): () => void {
               onClick: async () => {
                 lastMt5FetchAt = Date.now();
                 await refreshMT5Connections();
+                if (!disposed && activeTab === 'mt5') renderContent();
                 toast('Refreshed MT5 bridge statuses.', 'info');
               },
             },
@@ -783,13 +929,13 @@ export function renderSettingsPage(container: HTMLElement): () => void {
                     'div',
                     { style: { padding: '8px 10px', borderRadius: 'var(--radius-md)', background: 'var(--bg-subtle)' } },
                     h('div', { className: 'text-2xs uppercase text-muted font-bold' }, 'Balance'),
-                    h('div', { className: 'text-sm font-bold num text-primary' }, formatCurrency(conn.balance || 0, accCur, { privacy })),
+                    h('div', { className: 'text-sm font-bold num text-primary' }, formatNativeCurrency(conn.balance || 0, accCur, { privacy })),
                   ),
                   h(
                     'div',
                     { style: { padding: '8px 10px', borderRadius: 'var(--radius-md)', background: 'var(--bg-subtle)' } },
                     h('div', { className: 'text-2xs uppercase text-muted font-bold' }, 'Equity'),
-                    h('div', { className: 'text-sm font-bold num text-primary' }, formatCurrency(conn.equity || 0, accCur, { privacy })),
+                    h('div', { className: 'text-sm font-bold num text-primary' }, formatNativeCurrency(conn.equity || 0, accCur, { privacy })),
                   ),
                   h(
                     'div',
@@ -1050,10 +1196,10 @@ export function renderSettingsPage(container: HTMLElement): () => void {
                   updateState((s) => {
                     s.settings.commissionPerContract = comm;
                     s.settings.breakevenThreshold = be;
-                    s.settings.defaultViewMode = viewSel.value as DashboardViewMode;
                     s.userProfile.name = profNameIn.value.trim() || s.userProfile.name;
                     s.userProfile.handle = profHandleIn.value.trim() || s.userProfile.handle;
                   });
+                  setViewMode(viewSel.value as DashboardViewMode);
                   toast('Trade settings saved!', 'success');
                 },
               },
@@ -1194,15 +1340,24 @@ export function renderSettingsPage(container: HTMLElement): () => void {
               e.preventDefault();
               const name = newCatNameIn.value.trim();
               if (!name) return;
+              const exists = getState().customTagCategories.some(
+                (c) => c.name.trim().toLowerCase() === name.toLowerCase(),
+              );
+              if (exists) {
+                toast(`Category "${name}" already exists.`, 'warning');
+                return;
+              }
               updateState((s) => {
                 s.customTagCategories.push({
                   id: `cat-${Date.now()}`,
                   name,
-                  color: newCatColor,
+                  color: safeHexColor(newCatColor),
                   values: [],
                 });
               });
+              newCatNameIn.value = '';
               toast(`Added category "${name}"`, 'success');
+              renderContent();
             },
           },
           h('div', { className: 'flex-1', style: { minWidth: '200px' } }, newCatNameIn),
@@ -1231,6 +1386,7 @@ export function renderSettingsPage(container: HTMLElement): () => void {
         'div',
         { className: 'grid gap-4', style: { gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))' } },
         ...categories.map((cat) => {
+          const validColor = safeHexColor(cat.color);
           const tagInput = h('input', {
             type: 'text',
             className: 'tz-input tz-input-sm flex-1',
@@ -1246,7 +1402,7 @@ export function renderSettingsPage(container: HTMLElement): () => void {
               h(
                 'div',
                 { className: 'flex items-center gap-2' },
-                h('span', { style: { width: '10px', height: '10px', borderRadius: '999px', background: cat.color } }),
+                h('span', { style: { width: '10px', height: '10px', borderRadius: '999px', background: validColor } }),
                 h('strong', { className: 'text-sm text-primary' }, cat.name),
                 h('span', { className: 'tz-badge tz-badge-neutral num' }, String(cat.values.length)),
               ),
@@ -1274,7 +1430,7 @@ export function renderSettingsPage(container: HTMLElement): () => void {
                 : cat.values.map((val) =>
                     h(
                       'span',
-                      { className: 'tz-chip tz-chip-removable', style: { height: '26px', borderColor: `color-mix(in srgb, ${cat.color} 40%, var(--border))` } },
+                      { className: 'tz-chip tz-chip-removable', style: { height: '26px', borderColor: `color-mix(in srgb, ${validColor} 40%, var(--border))` } },
                       val,
                       h(
                         'button',
@@ -1302,10 +1458,20 @@ export function renderSettingsPage(container: HTMLElement): () => void {
                   e.preventDefault();
                   const v = tagInput.value.trim();
                   if (!v) return;
+                  const exists = cat.values.some((t) => t.trim().toLowerCase() === v.toLowerCase());
+                  if (exists) {
+                    toast(`Tag "${v}" already exists in "${cat.name}".`, 'warning');
+                    tagInput.value = '';
+                    return;
+                  }
                   updateState((s) => {
                     const target = s.customTagCategories.find((c) => c.id === cat.id);
-                    if (target && !target.values.includes(v)) target.values.push(v);
+                    if (target && !target.values.some((t) => t.trim().toLowerCase() === v.toLowerCase())) {
+                      target.values.push(v);
+                    }
                   });
+                  tagInput.value = '';
+                  renderContent();
                 },
               },
               tagInput,
@@ -1328,26 +1494,28 @@ export function renderSettingsPage(container: HTMLElement): () => void {
         h(
           'div',
           { className: 'flex items-center gap-2 flex-wrap' },
-          ...mistakes.map((mk) =>
-            h(
-              'span',
-              { className: 'tz-chip tz-chip-removable', style: { background: 'var(--loss-bg)', borderColor: 'var(--loss-border)', color: 'var(--loss-strong)' } },
-              mk,
-              h(
-                'button',
-                {
-                  type: 'button',
-                  'aria-label': `Remove mistake ${mk}`,
-                  onClick: () => {
-                    mistakes = mistakes.filter((m) => m !== mk);
-                    saveMistakes(mistakes);
-                    renderContent();
-                  },
-                },
-                '×',
+          mistakes.length === 0
+            ? h('span', { className: 'text-xs text-subtle' }, 'No mistake tags configured.')
+            : mistakes.map((mk) =>
+                h(
+                  'span',
+                  { className: 'tz-chip tz-chip-removable', style: { background: 'var(--loss-bg)', borderColor: 'var(--loss-border)', color: 'var(--loss-strong)' } },
+                  mk,
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      'aria-label': `Remove mistake ${mk}`,
+                      onClick: () => {
+                        mistakes = mistakes.filter((m) => m !== mk);
+                        saveMistakes(mistakes);
+                        renderContent();
+                      },
+                    },
+                    '×',
+                  ),
+                ),
               ),
-            ),
-          ),
         ),
         h(
           'form',
@@ -1356,9 +1524,15 @@ export function renderSettingsPage(container: HTMLElement): () => void {
             onSubmit: (e: Event) => {
               e.preventDefault();
               const val = newMistakeIn.value.trim();
-              if (!val || mistakes.includes(val)) return;
+              if (!val) return;
+              if (mistakes.some((m) => m.trim().toLowerCase() === val.toLowerCase())) {
+                toast(`Mistake tag "${val}" already exists.`, 'warning');
+                newMistakeIn.value = '';
+                return;
+              }
               mistakes = [...mistakes, val];
               saveMistakes(mistakes);
+              newMistakeIn.value = '';
               toast(`Added mistake tag "${val}"`, 'success');
               renderContent();
             },
@@ -1372,15 +1546,28 @@ export function renderSettingsPage(container: HTMLElement): () => void {
 
   const renderAppearanceTab = (): HTMLElement => {
     const st = getState().settings;
-    const order = st.sidebarOrder?.length ? st.sidebarOrder : DEFAULT_SIDEBAR_ORDER;
+    const rawOrder = st.sidebarOrder?.length ? st.sidebarOrder : DEFAULT_SIDEBAR_ORDER;
 
-    const moveItem = (idx: number, delta: -1 | 1) => {
-      const next = [...order];
-      const target = idx + delta;
-      if (target < 0 || target >= next.length) return;
-      [next[idx], next[target]] = [next[target], next[idx]];
+    const sectionOrders = SIDEBAR_SECTIONS.map((sec) => {
+      const rank = (k: string) => {
+        const idx = rawOrder.indexOf(k);
+        return idx >= 0 ? idx : 999;
+      };
+      return {
+        title: sec.title,
+        keys: [...sec.keys].sort((a, b) => rank(a) - rank(b)),
+      };
+    });
+
+    const moveItemInSection = (sectionIdx: number, itemIdx: number, delta: -1 | 1) => {
+      const nextSections = sectionOrders.map((sec) => ({ ...sec, keys: [...sec.keys] }));
+      const targetSec = nextSections[sectionIdx];
+      const swapIdx = itemIdx + delta;
+      if (!targetSec || swapIdx < 0 || swapIdx >= targetSec.keys.length) return;
+      [targetSec.keys[itemIdx], targetSec.keys[swapIdx]] = [targetSec.keys[swapIdx], targetSec.keys[itemIdx]];
+      const merged = nextSections.flatMap((sec) => sec.keys);
       updateState((s) => {
-        s.settings.sidebarOrder = next;
+        s.settings.sidebarOrder = merged;
       });
     };
 
@@ -1461,12 +1648,11 @@ export function renderSettingsPage(container: HTMLElement): () => void {
             { className: 'tz-toggle' },
             h('input', {
               type: 'checkbox',
-              checked: st.privacyMode,
+              checked: st.privacyMode || st.defaultViewMode === 'privacy',
               onChange: () => {
-                updateState((s) => {
-                  s.settings.privacyMode = !s.settings.privacyMode;
-                });
-                toast(st.privacyMode ? 'Privacy mode disabled.' : 'Privacy mode enabled — balances masked.', 'info');
+                togglePrivacyMode();
+                const isNowPrivate = getState().settings.privacyMode;
+                toast(isNowPrivate ? 'Privacy mode enabled — balances masked.' : 'Privacy mode disabled.', 'info');
               },
             }),
             h('span', { className: 'tz-toggle-track' }, h('span', { className: 'tz-toggle-thumb' })),
@@ -1486,7 +1672,7 @@ export function renderSettingsPage(container: HTMLElement): () => void {
             'div',
             { className: 'flex-col' },
             h('span', { className: 'tz-card-title' }, icon('sidebar', 16), 'Customize Sidebar Navigation Order'),
-            h('span', { className: 'tz-card-subtitle' }, 'Reorder navigation items — changes update the sidebar immediately.'),
+            h('span', { className: 'tz-card-subtitle' }, 'Reorder navigation items within each sidebar section — changes apply immediately.'),
           ),
           h(
             'button',
@@ -1506,55 +1692,62 @@ export function renderSettingsPage(container: HTMLElement): () => void {
         ),
         h(
           'div',
-          { className: 'tz-card-body flex-col gap-2' },
-          ...order.map((key, idx) => {
-            const meta = SIDEBAR_META[key] ?? { label: key, ic: 'compass' };
-            return h(
+          { className: 'tz-card-body flex-col gap-4' },
+          ...sectionOrders.map((sec, secIdx) =>
+            h(
               'div',
-              {
-                className: 'flex items-center justify-between gap-2',
-                style: {
-                  padding: '8px 12px',
-                  borderRadius: 'var(--radius-md)',
-                  border: '1px solid var(--border)',
-                  background: 'var(--bg-subtle)',
-                },
-              },
-              h(
-                'div',
-                { className: 'flex items-center gap-3' },
-                h('span', { className: 'text-2xs text-subtle num font-bold', style: { width: '18px' } }, String(idx + 1)),
-                icon(meta.ic, 15),
-                h('span', { className: 'text-sm font-medium text-primary' }, meta.label),
-              ),
-              h(
-                'div',
-                { className: 'flex items-center gap-1' },
-                h(
-                  'button',
+              { className: 'flex-col gap-2' },
+              h('span', { className: 'text-2xs uppercase text-muted font-bold', style: { letterSpacing: '0.06em' } }, sec.title),
+              ...sec.keys.map((key, idx) => {
+                const meta = SIDEBAR_META[key] ?? { label: key, ic: 'compass' };
+                return h(
+                  'div',
                   {
-                    type: 'button',
-                    className: 'tz-btn tz-btn-secondary tz-btn-icon tz-btn-sm',
-                    disabled: idx === 0,
-                    title: 'Move Up',
-                    onClick: () => moveItem(idx, -1),
+                    className: 'flex items-center justify-between gap-2',
+                    style: {
+                      padding: '8px 12px',
+                      borderRadius: 'var(--radius-md)',
+                      border: '1px solid var(--border)',
+                      background: 'var(--bg-subtle)',
+                    },
                   },
-                  icon('chevron-up', 14),
-                ),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'tz-btn tz-btn-secondary tz-btn-icon tz-btn-sm',
-                    disabled: idx === order.length - 1,
-                    title: 'Move Down',
-                    onClick: () => moveItem(idx, 1),
-                  },
-                  icon('chevron-down', 14),
-                ),
-              ),
-            );
-          }),
+                  h(
+                    'div',
+                    { className: 'flex items-center gap-3' },
+                    h('span', { className: 'text-2xs text-subtle num font-bold', style: { width: '18px' } }, String(idx + 1)),
+                    icon(meta.ic, 15),
+                    h('span', { className: 'text-sm font-medium text-primary' }, meta.label),
+                  ),
+                  h(
+                    'div',
+                    { className: 'flex items-center gap-1' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'tz-btn tz-btn-secondary tz-btn-icon tz-btn-sm',
+                        disabled: idx === 0,
+                        title: 'Move Up',
+                        onClick: () => moveItemInSection(secIdx, idx, -1),
+                      },
+                      icon('chevron-up', 14),
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'tz-btn tz-btn-secondary tz-btn-icon tz-btn-sm',
+                        disabled: idx === sec.keys.length - 1,
+                        title: 'Move Down',
+                        onClick: () => moveItemInSection(secIdx, idx, 1),
+                      },
+                      icon('chevron-down', 14),
+                    ),
+                  ),
+                );
+              }),
+            ),
+          ),
         ),
       ),
     );
@@ -1571,11 +1764,33 @@ export function renderSettingsPage(container: HTMLElement): () => void {
         if (!file) return;
         try {
           const text = await file.text();
-          const parsed = JSON.parse(text) as Partial<AppState>;
-          if (!parsed || !Array.isArray(parsed.trades) || !Array.isArray(parsed.accounts)) {
+          const rawParsed = JSON.parse(text, (key, value) =>
+            UNSAFE_OBJECT_KEYS.has(key) ? undefined : value,
+          ) as unknown;
+          const sanitized = stripUnsafeKeys(rawParsed) as Partial<AppState> | null;
+          if (
+            !sanitized ||
+            typeof sanitized !== 'object' ||
+            Array.isArray(sanitized) ||
+            !Array.isArray(sanitized.trades) ||
+            !Array.isArray(sanitized.accounts)
+          ) {
             toast('Invalid backup file — expected JSON containing trades and accounts arrays.', 'error');
             return;
           }
+          const isValidRecord = (item: unknown): item is { id: string } =>
+            Boolean(item && typeof item === 'object' && !Array.isArray(item) && typeof (item as { id?: unknown }).id === 'string');
+          if (!sanitized.trades.every(isValidRecord) || !sanitized.accounts.every(isValidRecord)) {
+            toast('Invalid backup file — trades and accounts entries must be objects with string IDs.', 'error');
+            return;
+          }
+          const normalized = normalizeState(sanitized);
+          const validAccountIds = new Set(normalized.accounts.map((a) => a.id));
+          normalized.filters.accountIds = normalized.filters.accountIds.filter((id) => validAccountIds.has(id));
+          if (normalized.settings.activeAccountId && !validAccountIds.has(normalized.settings.activeAccountId)) {
+            normalized.settings.activeAccountId = undefined;
+          }
+
           const confirmModal = mountModal({
             title: 'Import Full JSON Backup?',
             subtitle: file.name,
@@ -1583,7 +1798,7 @@ export function renderSettingsPage(container: HTMLElement): () => void {
             body: h(
               'p',
               { className: 'text-sm text-secondary' },
-              `This will replace your current workspace with ${parsed.trades.length} trades, ${parsed.accounts.length} accounts, and ${(parsed.journalEntries ?? []).length} journal entries.`,
+              `This will replace your current workspace with ${normalized.trades.length} trades, ${normalized.accounts.length} accounts, and ${normalized.journalEntries.length} journal entries.`,
             ),
             footer: [
               h('button', { type: 'button', className: 'tz-btn tz-btn-secondary', onClick: () => confirmModal.close() }, 'Cancel'),
@@ -1594,10 +1809,58 @@ export function renderSettingsPage(container: HTMLElement): () => void {
                   className: 'tz-btn tz-btn-primary',
                   onClick: () => {
                     updateState((s) => {
-                      Object.assign(s, parsed);
+                      const next = normalized as AppState;
+                      s.version = next.version;
+                      s.lastUpdatedAt = next.lastUpdatedAt;
+                      s.userProfile = next.userProfile;
+                      s.trades = next.trades;
+                      s.accounts = next.accounts;
+                      s.journalEntries = next.journalEntries;
+                      s.playbooks = next.playbooks;
+                      s.notebookFolders = next.notebookFolders;
+                      s.notebookNotes = next.notebookNotes;
+                      s.notebookTemplates = next.notebookTemplates;
+                      s.propAccounts = next.propAccounts;
+                      s.aiAgents = next.aiAgents;
+                      s.spaceRooms = next.spaceRooms;
+                      s.spacePosts = next.spacePosts;
+                      s.leaderboard = next.leaderboard;
+                      s.mentorFeedback = next.mentorFeedback;
+                      s.backtestSessions = next.backtestSessions;
+                      s.economicEvents = next.economicEvents;
+                      s.brokers = next.brokers;
+                      s.dashboardTemplates = next.dashboardTemplates;
+                      s.activeTemplateId = next.activeTemplateId;
+                      s.filters = next.filters;
+                      s.settings = next.settings;
+                      s.customTagCategories = next.customTagCategories;
                     });
+                    const ui = getUI();
+                    const tradeIds = new Set(normalized.trades.map((t) => t.id));
+                    const playbookIds = new Set(normalized.playbooks.map((p) => p.id));
+                    const noteIds = new Set(normalized.notebookNotes.map((n) => n.id));
+                    updateUI({
+                      selectedTradeId:
+                        ui.selectedTradeId && tradeIds.has(ui.selectedTradeId)
+                          ? ui.selectedTradeId
+                          : normalized.trades[0]?.id ?? null,
+                      selectedReplayTradeId:
+                        ui.selectedReplayTradeId && tradeIds.has(ui.selectedReplayTradeId)
+                          ? ui.selectedReplayTradeId
+                          : normalized.trades.find((t) => t.status !== 'Open')?.id ?? normalized.trades[0]?.id ?? null,
+                      selectedPlaybookId:
+                        ui.selectedPlaybookId && playbookIds.has(ui.selectedPlaybookId)
+                          ? ui.selectedPlaybookId
+                          : normalized.playbooks[0]?.id ?? null,
+                      activeNotebookId:
+                        ui.activeNotebookId && noteIds.has(ui.activeNotebookId)
+                          ? ui.activeNotebookId
+                          : normalized.notebookNotes[0]?.id ?? null,
+                    });
+                    mistakes = loadMistakes();
                     toast('Backup imported successfully!', 'success');
                     confirmModal.close();
+                    if (!disposed) renderContent();
                   },
                 },
                 'Confirm Import',
@@ -1783,25 +2046,17 @@ export function renderSettingsPage(container: HTMLElement): () => void {
       ),
       h(
         'div',
-        {
-          className: 'grid gap-4 items-start',
-          style: { gridTemplateColumns: 'minmax(195px, 215px) minmax(0, 1fr)' },
-        },
+        { className: 'tz-settings-layout' },
         navCard,
         panel,
       ),
     );
-
-    if (window.innerWidth <= 860) {
-      const grid = page.children[1] as HTMLElement;
-      if (grid) grid.style.gridTemplateColumns = 'minmax(0, 1fr)';
-    }
 
     container.appendChild(page);
   };
 
   renderContent();
   return () => {
-    // Nothing to clean up
+    disposed = true;
   };
 }

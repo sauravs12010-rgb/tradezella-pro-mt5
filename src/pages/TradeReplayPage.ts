@@ -21,7 +21,7 @@ import {
 } from '../lib/candlestick';
 import { clsx, h, toast } from '../lib/dom';
 import { icon } from '../lib/icons';
-import { getState, getUI, setRoute, updateState } from '../lib/store';
+import { getState, getUI, setRoute, updateState, updateUI } from '../lib/store';
 import type { OHLCVBar, ReplayTick, Timeframe, Trade } from '../types/trading';
 import {
   formatCurrency,
@@ -71,6 +71,7 @@ let persistedIndicators: Pick<IndicatorConfig, 'ema20' | 'vwap' | 'fvg' | 'rsi'>
   fvg: false,
   rsi: false,
 };
+const draftNotesByTradeId = new Map<string, string>();
 
 /* -------------------------------------------------------------------------- */
 /*                          Scoped Replay Stylesheet                          */
@@ -552,14 +553,26 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
     ticks = generateReplayTicks(trade, count);
     bars = ticks.map((t) => t.bar);
 
-    entryIdx = ticks.findIndex((t) => t.phase === 'entry');
-    if (entryIdx < 0) entryIdx = Math.floor(ticks.length * 0.16);
-    exitIdx = ticks.findIndex((t) => t.phase === 'exit');
-    if (exitIdx < 0) exitIdx = ticks.length - 1;
-    maeIdx = ticks.findIndex((t) => t.eventLabel === 'MAE Low/High');
-    mfeIdx = ticks.findIndex((t) => t.eventLabel === 'MFE Peak');
-    if (maeIdx < 0) maeIdx = entryIdx + Math.floor((exitIdx - entryIdx) * 0.3);
-    if (mfeIdx < 0) mfeIdx = entryIdx + Math.floor((exitIdx - entryIdx) * 0.7);
+    if (ticks.length === 0) {
+      entryIdx = 0;
+      exitIdx = 0;
+      maeIdx = 0;
+      mfeIdx = 0;
+    } else {
+      entryIdx = ticks.findIndex((t) => t.phase === 'entry');
+      if (entryIdx < 0) entryIdx = Math.floor(ticks.length * 0.16);
+      exitIdx = ticks.findIndex((t) => t.phase === 'exit');
+      if (exitIdx < 0) exitIdx = ticks.length - 1;
+      maeIdx = ticks.findIndex((t) => t.eventLabel === 'MAE Low/High');
+      mfeIdx = ticks.findIndex((t) => t.eventLabel === 'MFE Peak');
+      if (maeIdx < 0) maeIdx = entryIdx + Math.floor((exitIdx - entryIdx) * 0.3);
+      if (mfeIdx < 0) mfeIdx = entryIdx + Math.floor((exitIdx - entryIdx) * 0.7);
+
+      entryIdx = Math.max(0, Math.min(ticks.length - 1, entryIdx));
+      exitIdx = Math.max(0, Math.min(ticks.length - 1, exitIdx));
+      maeIdx = Math.max(0, Math.min(ticks.length - 1, maeIdx));
+      mfeIdx = Math.max(0, Math.min(ticks.length - 1, mfeIdx));
+    }
 
     // Build higher-timeframe synchronized context chart
     htfTf = getHtfTimeframe(trade);
@@ -579,23 +592,34 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
     );
 
     // Start shortly before entry so trader sees setup build-up immediately
-    cursor = Math.max(8, Math.min(ticks.length, entryIdx - 3));
+    cursor = ticks.length === 0 ? 0 : Math.max(1, Math.min(ticks.length, entryIdx - 3));
   }
 
   loadTradeData(activeTrade);
 
-  const getCurrentTick = (): ReplayTick =>
-    ticks[Math.max(0, Math.min(ticks.length - 1, cursor - 1))];
+  const getCurrentTick = (): ReplayTick | null => {
+    if (ticks.length === 0) return null;
+    return ticks[Math.max(0, Math.min(ticks.length - 1, cursor - 1))] ?? null;
+  };
 
   const getProfile = () => getSymbolProfile(activeTrade.symbol, activeTrade.avgEntry);
 
   const computeHtfVisibleCount = (unixTime: number): number => {
+    if (htfBars.length === 0) return 0;
     let count = 1;
     for (let i = 0; i < htfBars.length; i += 1) {
       if (htfBars[i].time <= unixTime) count = i + 1;
       else break;
     }
-    return Math.max(20, Math.min(htfBars.length, count));
+    return Math.max(1, Math.min(htfBars.length, count));
+  };
+
+  const findHtfBarForTime = (tickTime: number): OHLCVBar | undefined => {
+    if (htfBars.length === 0) return undefined;
+    for (let i = htfBars.length - 1; i >= 0; i -= 1) {
+      if (htfBars[i].time <= tickTime) return htfBars[i];
+    }
+    return undefined;
   };
 
   /* --------------------------- DOM Construction --------------------------- */
@@ -741,7 +765,24 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
     ),
   );
 
-  const primaryPane = h('div', { className: 'rp-chart-pane' }, primaryChartEl, primaryPaneTag);
+  const primaryEmptyEl = h(
+    'div',
+    {
+      className: 'tz-empty',
+      style: {
+        display: 'none',
+        position: 'absolute',
+        inset: '0',
+        zIndex: '6',
+        background: 'var(--bg-surface)',
+        justifyContent: 'center',
+      },
+    },
+    h('div', { className: 'tz-empty-icon' }, icon('replay', 20)),
+    h('div', { className: 'tz-empty-title' }, 'No replay data available'),
+    h('div', { className: 'tz-empty-desc' }, 'Could not generate replay ticks for this trade.'),
+  );
+  const primaryPane = h('div', { className: 'rp-chart-pane' }, primaryChartEl, primaryEmptyEl, primaryPaneTag);
 
   const htfChartEl = h('div', { style: { flex: '1 1 0%', minHeight: '220px', width: '100%' } });
   const htfPaneTag = h('div', { className: 'rp-chart-pane-tag' }, `${htfTf} Context`);
@@ -854,11 +895,14 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
 
   const scrubber = h('input', {
     type: 'range',
-    min: '1',
+    min: ticks.length === 0 ? '0' : '1',
     max: String(ticks.length),
     value: String(cursor),
     'aria-label': 'Replay timeline scrubber',
-    onInput: () => jumpToCursor(Number(scrubber.value)),
+    onInput: () => {
+      pause();
+      jumpToCursor(Number(scrubber.value));
+    },
   }) as HTMLInputElement;
 
   const pinLayer = h('div', {
@@ -1030,11 +1074,12 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
 
   function renderScrubberPins() {
     pinLayer.innerHTML = '';
+    if (ticks.length === 0) return;
     const max = Math.max(1, ticks.length - 1);
     const pins: Array<{ idx: number; cls: string; title: string }> = [
       { idx: entryIdx, cls: 'entry', title: `Jump to Entry @ ${formatPrice(activeTrade.avgEntry, activeTrade.symbol)}` },
       { idx: maeIdx, cls: 'mae', title: `Jump to MAE (${fmtMoney(activeTrade.mae)})` },
-      { idx: mfeIdx, cls: 'mfe', title: `Jump to MFE (+${fmtMoney(Math.abs(activeTrade.mfe))})` },
+      { idx: mfeIdx, cls: 'mfe', title: `Jump to MFE (${fmtMoney(Math.abs(activeTrade.mfe), true)})` },
     ];
     if (activeTrade.status !== 'Open') {
       pins.push({
@@ -1065,11 +1110,46 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
 
   function syncChartsAndHud() {
     const tick = getCurrentTick();
+    if (!tick || ticks.length === 0) {
+      primaryEmptyEl.style.display = 'flex';
+      primaryChart?.setVisibleCount(0);
+      primaryChart?.setMarkers([]);
+      primaryChart?.setPriceLines([]);
+      if (dualChart && htfChart) {
+        htfChart.setVisibleCount(0);
+        htfChart.setMarkers([]);
+        htfChart.setPriceLines([]);
+      }
+      hudDot.classList.remove('live');
+      hudPhaseText.textContent = 'No Data';
+      hudPhaseText.style.color = 'var(--text-muted)';
+      hudPnlVal.textContent = '—';
+      hudPnlVal.style.color = 'var(--text-secondary)';
+      hudRBadge.textContent = '—';
+      hudRBadge.className = 'tz-badge tz-badge-neutral';
+      hudPosLine.textContent = 'No replay ticks available';
+      hudPriceLine.textContent = `${activeTrade.symbol}: —`;
+      scrubber.min = '0';
+      scrubber.max = '0';
+      scrubber.value = '0';
+      scrubber.disabled = true;
+      barReadout.textContent = '0 / 0';
+      clockReadout.textContent = '—';
+      playBtnIcon.innerHTML = '';
+      playBtnIcon.appendChild(icon('play', 14));
+      playBtnText.textContent = 'Play';
+      for (const [s, b] of speedButtons) b.classList.toggle('active', s === speed);
+      return;
+    }
+
+    primaryEmptyEl.style.display = 'none';
+    scrubber.min = '1';
+    scrubber.disabled = false;
     const curBarIdx = cursor - 1;
 
     // Markers appear progressively — zero lookahead!
     const markers: ChartMarker[] = [];
-    if (curBarIdx >= entryIdx) {
+    if (curBarIdx >= entryIdx && ticks[entryIdx]) {
       markers.push({
         time: ticks[entryIdx].time,
         position: activeTrade.side === 'Long' ? 'belowBar' : 'aboveBar',
@@ -1079,7 +1159,7 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
         size: 1.2,
       });
     }
-    if (curBarIdx >= maeIdx && maeIdx > entryIdx && maeIdx < exitIdx) {
+    if (curBarIdx >= maeIdx && maeIdx > entryIdx && maeIdx < exitIdx && ticks[maeIdx]) {
       markers.push({
         time: ticks[maeIdx].time,
         position: activeTrade.side === 'Long' ? 'belowBar' : 'aboveBar',
@@ -1089,7 +1169,7 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
         size: 0.9,
       });
     }
-    if (curBarIdx >= mfeIdx && mfeIdx > entryIdx && mfeIdx < exitIdx) {
+    if (curBarIdx >= mfeIdx && mfeIdx > entryIdx && mfeIdx < exitIdx && ticks[mfeIdx]) {
       markers.push({
         time: ticks[mfeIdx].time,
         position: activeTrade.side === 'Long' ? 'aboveBar' : 'belowBar',
@@ -1099,7 +1179,7 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
         size: 0.9,
       });
     }
-    if (activeTrade.status !== 'Open' && curBarIdx >= exitIdx) {
+    if (activeTrade.status !== 'Open' && curBarIdx >= exitIdx && ticks[exitIdx]) {
       markers.push({
         time: ticks[exitIdx].time,
         position: activeTrade.side === 'Long' ? 'aboveBar' : 'belowBar',
@@ -1110,7 +1190,7 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
       });
     }
 
-    // Active Price Lines
+    // Active Price Lines (shown once trade is entered — no lookahead)
     const lines: PriceLine[] = [];
     if (curBarIdx >= entryIdx) {
       lines.push({
@@ -1122,34 +1202,36 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
           tick.phase === 'open' || tick.phase === 'entry'
             ? fmtMoney(tick.floatingPnl, true)
             : tick.phase === 'exit' || tick.phase === 'post'
-              ? `Closed ${fmtMoney(activeTrade.netPnl, true)}`
+              ? activeTrade.status === 'Open'
+                ? `Open ${fmtMoney(activeTrade.netPnl, true)}`
+                : `Closed ${fmtMoney(activeTrade.netPnl, true)}`
               : undefined,
         lineStyle: 'dashed',
         lineWidth: 1.5,
         axisTag: true,
       });
-    }
-    if (activeTrade.stopLoss && activeTrade.stopLoss > 0) {
-      lines.push({
-        id: 'rp-sl',
-        price: activeTrade.stopLoss,
-        color: '#EF4444',
-        label: 'SL',
-        lineStyle: 'dotted',
-        lineWidth: 1.3,
-        axisTag: true,
-      });
-    }
-    if (activeTrade.takeProfit && activeTrade.takeProfit > 0) {
-      lines.push({
-        id: 'rp-tp',
-        price: activeTrade.takeProfit,
-        color: '#10B981',
-        label: 'TP',
-        lineStyle: 'dotted',
-        lineWidth: 1.3,
-        axisTag: true,
-      });
+      if (activeTrade.stopLoss && activeTrade.stopLoss > 0) {
+        lines.push({
+          id: 'rp-sl',
+          price: activeTrade.stopLoss,
+          color: '#EF4444',
+          label: 'SL',
+          lineStyle: 'dotted',
+          lineWidth: 1.3,
+          axisTag: true,
+        });
+      }
+      if (activeTrade.takeProfit && activeTrade.takeProfit > 0) {
+        lines.push({
+          id: 'rp-tp',
+          price: activeTrade.takeProfit,
+          color: '#10B981',
+          label: 'TP',
+          lineStyle: 'dotted',
+          lineWidth: 1.3,
+          axisTag: true,
+        });
+      }
     }
 
     primaryChart?.setVisibleCount(cursor);
@@ -1160,8 +1242,8 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
       const htfCount = computeHtfVisibleCount(tick.time);
       htfChart.setVisibleCount(htfCount);
       const htfMarkers: ChartMarker[] = [];
-      if (curBarIdx >= entryIdx) {
-        const entryBar = htfBars.find((b) => b.time >= ticks[entryIdx].time) ?? htfBars[Math.floor(htfBars.length * 0.35)];
+      if (curBarIdx >= entryIdx && ticks[entryIdx]) {
+        const entryBar = findHtfBarForTime(ticks[entryIdx].time);
         if (entryBar) {
           htfMarkers.push({
             time: entryBar.time,
@@ -1172,8 +1254,8 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
           });
         }
       }
-      if (activeTrade.status !== 'Open' && curBarIdx >= exitIdx) {
-        const exitBar = htfBars.find((b) => b.time >= ticks[exitIdx].time) ?? htfBars[Math.floor(htfBars.length * 0.72)];
+      if (activeTrade.status !== 'Open' && curBarIdx >= exitIdx && ticks[exitIdx]) {
+        const exitBar = findHtfBarForTime(ticks[exitIdx].time);
         if (exitBar) {
           htfMarkers.push({
             time: exitBar.time,
@@ -1210,13 +1292,16 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
       hudPosLine.textContent = `${tick.positionQty} @ ${formatPrice(activeTrade.avgEntry, activeTrade.symbol)}`;
     } else {
       hudDot.classList.remove('live');
-      hudPhaseText.textContent = activeTrade.status === 'Open' ? 'Open Mark' : 'Closed Trade';
+      const isOpenTrade = activeTrade.status === 'Open';
+      hudPhaseText.textContent = isOpenTrade ? 'Open Mark' : 'Closed Trade';
       hudPhaseText.style.color = activeTrade.netPnl >= 0 ? 'var(--profit-strong)' : 'var(--loss-strong)';
       hudPnlVal.textContent = fmtMoney(activeTrade.netPnl, true);
       hudPnlVal.style.color = activeTrade.netPnl >= 0 ? 'var(--profit-strong)' : 'var(--loss-strong)';
       hudRBadge.textContent = formatR(activeTrade.realizedR);
       hudRBadge.className = clsx('tz-badge', activeTrade.netPnl >= 0 ? 'tz-badge-win' : 'tz-badge-loss');
-      hudPosLine.textContent = `Flat · Exit ${activeTrade.avgExit !== undefined ? formatPrice(activeTrade.avgExit, activeTrade.symbol) : '—'}`;
+      hudPosLine.textContent = isOpenTrade
+        ? `Open ${activeTrade.quantity} @ ${formatPrice(activeTrade.avgEntry, activeTrade.symbol)}`
+        : `Flat · Exit ${activeTrade.avgExit !== undefined ? formatPrice(activeTrade.avgExit, activeTrade.symbol) : '—'}`;
     }
 
     // Controls Bar
@@ -1234,6 +1319,12 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
 
   function renderDomTab() {
     const tick = getCurrentTick();
+    if (!tick) {
+      inspectorBody.appendChild(
+        h('div', { className: 'text-xs text-muted text-center', style: { padding: '24px 12px' } }, 'No replay ticks available for DOM depth.'),
+      );
+      return;
+    }
     const prof = getProfile();
     const spread = Math.max(prof.tickSize, prof.tickSize * (prof.multiplier >= 1000 ? 1.5 : 2));
     const book = generateOrderBook(tick.bar.close, spread, prof.tickSize, `${activeTrade.id}-${cursor}`, 10);
@@ -1299,7 +1390,11 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
         'div',
         { className: 'rp-dom-spread' },
         h('span', { className: 'text-primary' }, `Last ${formatPrice(book.midPrice, activeTrade.symbol)}`),
-        h('span', { className: 'text-2xs text-muted' }, `Spread ${book.spread}`),
+        h(
+          'span',
+          { className: 'text-2xs text-muted' },
+          `Spread ${Number.isFinite(book.spread) ? book.spread.toFixed(prof.decimals) : formatPrice(book.spread, activeTrade.symbol)}`,
+        ),
       ),
     );
 
@@ -1310,9 +1405,9 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
           'div',
           { className: 'tz-dom-row' },
           h('div', { className: 'tz-dom-bar-bid', style: { width: `${Math.round(row.intensity * 100)}%` } }),
-          h('span', { style: { fontWeight: '600', position: 'relative', zIndex: '1' } }, String(row.size)),
+          h('span', { className: 'text-muted', style: { position: 'relative', zIndex: '1' } }, String(row.total)),
           h('span', { className: 'font-bold', style: { color: 'var(--profit-strong)', textAlign: 'center', position: 'relative', zIndex: '1' } }, formatPrice(row.price, activeTrade.symbol)),
-          h('span', { className: 'text-muted', style: { textAlign: 'right', position: 'relative', zIndex: '1' } }, String(row.total)),
+          h('span', { style: { textAlign: 'right', fontWeight: '600', position: 'relative', zIndex: '1' } }, String(row.size)),
         ),
       );
     }
@@ -1325,6 +1420,12 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
 
   function renderTapeTab() {
     const tick = getCurrentTick();
+    if (!tick) {
+      inspectorBody.appendChild(
+        h('div', { className: 'text-xs text-muted text-center', style: { padding: '24px 12px' } }, 'No replay ticks available for Time & Sales.'),
+      );
+      return;
+    }
     const prof = getProfile();
     const prints = generateTimeAndSales(tick.bar.close, `${activeTrade.id}-${cursor}`, prof.tickSize, 40);
 
@@ -1392,19 +1493,30 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
   }
 
   function renderInsightsTab() {
+    if (ticks.length === 0) {
+      inspectorBody.appendChild(
+        h('div', { className: 'text-xs text-muted text-center', style: { padding: '24px 12px' } }, 'No replay ticks available for AI insights.'),
+      );
+      return;
+    }
     const curBarIdx = cursor - 1;
     const leftOnTable = Math.max(0, activeTrade.bestExitPnl - activeTrade.netPnl);
     const heatPct = activeTrade.initialRisk > 0 ? Math.min(200, (Math.abs(activeTrade.mae) / activeTrade.initialRisk) * 100) : 0;
     const mfeR = activeTrade.initialRisk > 0 ? activeTrade.mfe / activeTrade.initialRisk : 0;
+    const hasZellaScale = Number.isFinite(activeTrade.zellaScale);
+    const zellaScale = hasZellaScale ? activeTrade.zellaScale : 0;
+    const zellaScaleLabel = hasZellaScale ? `${zellaScale.toFixed(0)}%` : '—';
 
     const exitVerdict =
-      activeTrade.zellaScale >= 75
+      zellaScale >= 75
         ? 'Elite Capture'
-        : activeTrade.zellaScale >= 50
+        : zellaScale >= 50
           ? 'Solid Exit'
           : activeTrade.netPnl >= 0
             ? 'Left Money'
-            : 'Stopped Out';
+            : activeTrade.status === 'Open'
+              ? 'Open'
+              : 'Stopped Out';
 
     const coachingTip =
       activeTrade.mistakes.length > 0
@@ -1413,8 +1525,11 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
           ? `Price ran ${fmtMoney(leftOnTable)} past your exit. Test trailing stops under structure or scaling 50% at 2R.`
           : heatPct > 80 && activeTrade.netPnl > 0
             ? `Trade took ${heatPct.toFixed(0)}% of planned risk heat before working. Waiting for retest confirmation may reduce MAE.`
-            : `Disciplined execution — captured ${activeTrade.zellaScale.toFixed(0)}% of the available range with clean risk definition.`;
+            : activeTrade.netPnl < 0
+              ? `Loss closed within planned risk parameters (${heatPct.toFixed(0)}% of initial risk heat). Review entry confirmation before the next ${activeTrade.symbol} setup.`
+              : `Disciplined execution — captured ${zellaScaleLabel} of the available range with clean risk definition.`;
 
+    const entryTick = ticks[entryIdx];
     const milestones: Array<{
       idx: number;
       title: string;
@@ -1426,7 +1541,7 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
       {
         idx: entryIdx,
         title: 'Entry Timing',
-        badge: formatClockET(ticks[entryIdx].time),
+        badge: entryTick ? formatClockET(entryTick.time) : '—',
         badgeCls: 'tz-badge-brand',
         iconName: 'target',
         body: `Entered ${activeTrade.side} ${activeTrade.quantity} ${activeTrade.symbol} @ ${formatPrice(activeTrade.avgEntry, activeTrade.symbol)}. Initial risk: ${fmtMoney(activeTrade.initialRisk)} (Planned ${formatR(activeTrade.plannedR, 1)}).`,
@@ -1442,16 +1557,16 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
       {
         idx: mfeIdx,
         title: 'Peak MFE Moment',
-        badge: `+${fmtMoney(Math.abs(activeTrade.mfe))}`,
+        badge: fmtMoney(Math.abs(activeTrade.mfe), true),
         badgeCls: 'tz-badge-win',
         iconName: 'trending-up',
-        body: `Maximum favorable excursion peaked at +${formatPercent(Math.abs(activeTrade.mfePct), 2)} (+${mfeR.toFixed(2)}R). Best possible exit value: ${fmtMoney(activeTrade.bestExitPnl, true)}.`,
+        body: `Maximum favorable excursion peaked at ${privacy ? '••••' : `+${formatPercent(Math.abs(activeTrade.mfePct), 2)}`} (+${mfeR.toFixed(2)}R). Best possible exit value: ${fmtMoney(activeTrade.bestExitPnl, true)}.`,
       },
       {
         idx: exitIdx,
-        title: `Exit Efficiency · ${activeTrade.zellaScale.toFixed(0)}%`,
+        title: `Exit Efficiency · ${zellaScaleLabel}`,
         badge: exitVerdict,
-        badgeCls: activeTrade.zellaScale >= 70 ? 'tz-badge-win' : activeTrade.netPnl >= 0 ? 'tz-badge-info' : 'tz-badge-loss',
+        badgeCls: zellaScale >= 70 ? 'tz-badge-win' : activeTrade.netPnl >= 0 ? 'tz-badge-info' : 'tz-badge-loss',
         iconName: 'award',
         body:
           activeTrade.status === 'Open'
@@ -1574,8 +1689,8 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
       onChange: () => {
         const nextPbId = pbSelect.value || undefined;
         const pb = playbooks.find((p) => p.id === nextPbId);
-        patchTradeQuietly({ playbookId: nextPbId, setup: pb?.name ?? activeTrade.setup });
-        toast('Updated playbook link', 'success', 1800);
+        patchTradeQuietly({ playbookId: nextPbId, setup: pb?.name });
+        toast(nextPbId ? 'Updated playbook link' : 'Unlinked playbook', 'success', 1800);
       },
     }) as HTMLSelectElement;
     pbSelect.appendChild(h('option', { value: '' }, 'No playbook linked'));
@@ -1676,22 +1791,31 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
     );
 
     // Notes Editor
+    const tradeId = activeTrade.id;
+    const hasDraft = draftNotesByTradeId.has(tradeId);
     const notesEl = h('textarea', {
       className: 'tz-textarea',
       placeholder: 'Capture what you saw on tape, execution timing, emotions...',
-      value: activeTrade.notes,
+      value: hasDraft ? draftNotesByTradeId.get(tradeId)! : activeTrade.notes,
       style: { minHeight: '115px', fontSize: '12px' },
     }) as HTMLTextAreaElement;
 
-    const saveNoteStatus = h('span', { className: 'text-2xs text-muted' }, 'Saved');
+    const saveNoteStatus = h('span', { className: 'text-2xs text-muted' }, hasDraft ? 'Unsaved edits' : 'Saved');
     const saveNotes = () => {
       const nextNotes = notesEl.value;
+      draftNotesByTradeId.delete(tradeId);
       patchTradeQuietly({ notes: nextNotes });
       saveNoteStatus.textContent = 'Saved ✓';
       toast('Replay notes saved to trade', 'success', 1800);
     };
     notesEl.addEventListener('input', () => {
-      saveNoteStatus.textContent = 'Unsaved edits';
+      if (notesEl.value === activeTrade.notes) {
+        draftNotesByTradeId.delete(tradeId);
+        saveNoteStatus.textContent = 'Saved';
+      } else {
+        draftNotesByTradeId.set(tradeId, notesEl.value);
+        saveNoteStatus.textContent = 'Unsaved edits';
+      }
     });
 
     inspectorBody.appendChild(
@@ -1756,7 +1880,8 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
     }
     htfChart.setSymbol(activeTrade.symbol, htfTf, getProfile().decimals);
     htfChart.setBars(htfBars);
-    htfChart.setVisibleCount(computeHtfVisibleCount(getCurrentTick().time));
+    const curTick = getCurrentTick();
+    htfChart.setVisibleCount(curTick ? computeHtfVisibleCount(curTick.time) : 0);
     htfChart.resetView();
   }
 
@@ -1785,14 +1910,19 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
     if (inspectorTab === 'dom' || inspectorTab === 'tape' || inspectorTab === 'insights') {
       renderInspector();
     }
+    if (cursor >= ticks.length) {
+      pause();
+    }
   }
 
   function play() {
-    if (playing) return;
-    if (cursor >= ticks.length) cursor = 1;
+    if (playing || ticks.length === 0) return;
+    const restarted = cursor >= ticks.length;
+    if (restarted) cursor = 1;
     playing = true;
     playTimer = setInterval(tickAdvance, SPEED_INTERVAL_MS[speed] ?? 520);
     syncChartsAndHud();
+    if (restarted) renderInspector();
   }
 
   function pause() {
@@ -1838,6 +1968,12 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
   }
 
   function jumpToCursor(next: number) {
+    if (ticks.length === 0) {
+      cursor = 0;
+      syncChartsAndHud();
+      if (inspectorTab !== 'notes') renderInspector();
+      return;
+    }
     cursor = Math.max(1, Math.min(ticks.length, Math.round(next)));
     syncChartsAndHud();
     if (inspectorTab !== 'notes') renderInspector();
@@ -1845,6 +1981,11 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
 
   function switchTrade(next: Trade) {
     pause();
+    window.history.replaceState(null, '', `#/trade-replay?replayTradeId=${encodeURIComponent(next.id)}`);
+    if (getUI().selectedReplayTradeId !== next.id) {
+      updateUI({ selectedReplayTradeId: next.id });
+      if (destroyed) return;
+    }
     loadTradeData(next);
     const prof = getProfile();
     primaryChart?.setSymbol(activeTrade.symbol, '1s Replay', prof.decimals);
@@ -1856,8 +1997,6 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
     renderScrubberPins();
     syncChartsAndHud();
     renderInspector();
-    // Keep UI route param synced quietly without clobbering replay mount
-    window.history.replaceState(null, '', `#/trade-replay?replayTradeId=${encodeURIComponent(next.id)}`);
   }
 
   /* --------------------------- Mount & Cleanup ---------------------------- */
@@ -1901,12 +2040,15 @@ export function renderTradeReplayPage(container: HTMLElement): (() => void) | vo
   document.addEventListener('click', onDocClick);
 
   const onKeyDown = (e: KeyboardEvent) => {
-    const tag = (e.target as HTMLElement | null)?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const target = e.target as HTMLElement | null;
+    const tag = target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
       return;
     }
     if (document.querySelector('.tz-modal-backdrop')) return;
     if (e.code === 'Space') {
+      if (target?.closest('button, a, [role="button"]')) return;
       e.preventDefault();
       togglePlay();
     } else if (e.key === 'ArrowRight') {

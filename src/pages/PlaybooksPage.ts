@@ -18,9 +18,11 @@ import {
   getFilteredTrades,
   getState,
   getUI,
+  resetFilters,
   setRoute,
   updateFilters,
   updateState,
+  updateUI,
 } from '../lib/store';
 import type {
   AssetClass,
@@ -42,6 +44,7 @@ import {
   formatPercent,
   formatProfitFactor,
   formatR,
+  toDateKey,
 } from '../utils/formatters';
 
 /* -------------------------------------------------------------------------- */
@@ -159,6 +162,43 @@ function getCheckedSet(pbId: string): Set<string> {
     checkedRulesByPlaybook.set(pbId, set);
   }
   return set;
+}
+
+function countValidCheckedRules(pb: Playbook, checkedSet: Set<string>): number {
+  let count = 0;
+  for (const group of RULE_GROUPS) {
+    const len = pb[group.key].length;
+    for (let i = 0; i < len; i += 1) {
+      if (checkedSet.has(`${group.key}:${i}`)) count += 1;
+    }
+  }
+  return count;
+}
+
+function reconcileCheckedRules(pbId: string, prevPb: Playbook, nextPb: Playbook): void {
+  const existingSet = checkedRulesByPlaybook.get(pbId);
+  if (!existingSet || existingSet.size === 0) return;
+
+  const nextSet = new Set<string>();
+  for (const group of RULE_GROUPS) {
+    const prevRules = prevPb[group.key];
+    const nextRules = nextPb[group.key];
+    const checkedTexts = new Map<string, number>();
+    prevRules.forEach((text, idx) => {
+      if (existingSet.has(`${group.key}:${idx}`)) {
+        checkedTexts.set(text, (checkedTexts.get(text) ?? 0) + 1);
+      }
+    });
+    nextRules.forEach((text, idx) => {
+      const remaining = checkedTexts.get(text) ?? 0;
+      if (remaining > 0) {
+        nextSet.add(`${group.key}:${idx}`);
+        checkedTexts.set(text, remaining - 1);
+      }
+    });
+  }
+
+  checkedRulesByPlaybook.set(pbId, nextSet);
 }
 
 function uid(prefix: string): string {
@@ -419,8 +459,19 @@ function openPlaybookFormModal(existing: Playbook | null, onSaved?: (pb: Playboo
               nameInput.focus();
               return;
             }
-            const parsedAssets: AssetClass[] = selectedAssets.size > 0 ? [...selectedAssets] : ['Futures'];
-            const targetRR = Math.max(0.1, Number.parseFloat(rrInput.value) || 2);
+            if (selectedAssets.size === 0) {
+              toast('Please select at least one asset class', 'error');
+              return;
+            }
+            const parsedAssets: AssetClass[] = [...selectedAssets];
+            const rawRR = rrInput.value.trim();
+            const parsedRR = rawRR === '' ? Number.NaN : Number(rawRR);
+            if (!Number.isFinite(parsedRR) || parsedRR < 0.5 || parsedRR > 20) {
+              toast('Target R:R must be between 0.5 and 20', 'error');
+              rrInput.focus();
+              return;
+            }
+            const targetRR = parsedRR;
             const timeframes = timeframesInput.value
               .split(',')
               .map((t) => t.trim())
@@ -445,6 +496,10 @@ function openPlaybookFormModal(existing: Playbook | null, onSaved?: (pb: Playboo
               timeframes: timeframes.length > 0 ? timeframes : undefined,
               sessions: existing?.sessions,
             };
+
+            if (existing) {
+              reconcileCheckedRules(saved.id, existing, saved);
+            }
 
             updateState((s) => {
               const idx = s.playbooks.findIndex((p) => p.id === saved.id);
@@ -609,19 +664,21 @@ export function renderPlaybooksPage(container: HTMLElement): () => void {
   const render = () => {
     const state = getState();
     const filteredTrades = getFilteredTrades(false);
+    const closedFiltered = filteredTrades.filter((t) => t.status !== 'Open');
     const playbooks = state.playbooks;
+    const validPbIds = new Set(playbooks.map((p) => p.id));
 
     // Pre-compute live metrics for each playbook
     const enriched = playbooks.map((pb) => {
-      const stats = computePlaybookStats(filteredTrades, pb.id);
+      const stats = computePlaybookStats(closedFiltered, pb.id);
       const totalAllTrades = state.trades.filter((t) => t.playbookId === pb.id && t.status !== 'Open').length;
       return { pb, stats, totalAllTrades };
     });
 
     // Combined KPI summary across all playbooks
-    const allPlaybookTrades = filteredTrades.filter((t) => Boolean(t.playbookId));
+    const allPlaybookTrades = closedFiltered.filter((t) => Boolean(t.playbookId && validPbIds.has(t.playbookId)));
     const combinedMetrics = computeDashboardMetrics(allPlaybookTrades, getActiveAccountInitialBalance());
-    const coveragePct = filteredTrades.length > 0 ? (allPlaybookTrades.length / filteredTrades.length) * 100 : 0;
+    const coveragePct = closedFiltered.length > 0 ? (allPlaybookTrades.length / closedFiltered.length) * 100 : 0;
     const totalMissedCount = playbooks.reduce((s, p) => s + p.missedTrades.length, 0);
     const sharedCount = playbooks.filter((p) => p.isShared).length;
 
@@ -637,9 +694,13 @@ export function renderPlaybooksPage(container: HTMLElement): () => void {
             pb.name,
             pb.description,
             ...pb.assetClasses,
+            ...pb.marketConditions,
             ...pb.setupRules,
             ...pb.entryRules,
             ...pb.exitRules,
+            ...pb.riskRules,
+            ...(pb.timeframes ?? []),
+            ...(pb.sessions ?? []),
           ]
             .join(' ')
             .toLowerCase();
@@ -1063,9 +1124,9 @@ export function renderPlaybookDetailPage(container: HTMLElement): () => void {
     destroyCharts();
     const state = getState();
     const uiId = getUI().selectedPlaybookId;
-    const playbook =
-      (uiId ? state.playbooks.find((p) => p.id === uiId) : undefined) ??
-      state.playbooks[0];
+    const playbook = uiId
+      ? state.playbooks.find((p) => p.id === uiId)
+      : state.playbooks[0];
 
     if (!playbook) {
       container.innerHTML = '';
@@ -1119,15 +1180,26 @@ export function renderPlaybookDetailPage(container: HTMLElement): () => void {
               type: 'button',
               className: 'tz-btn tz-btn-danger',
               onClick: () => {
-                updateState((s) => {
-                  s.playbooks = s.playbooks.filter((p) => p.id !== playbook.id);
-                  for (const t of s.trades) {
-                    if (t.playbookId === playbook.id) t.playbookId = undefined;
-                  }
-                });
+                checkedRulesByPlaybook.delete(playbook.id);
+                updateState(
+                  (s) => {
+                    s.playbooks = s.playbooks.filter((p) => p.id !== playbook.id);
+                    for (const t of s.trades) {
+                      if (t.playbookId === playbook.id) t.playbookId = undefined;
+                    }
+                    s.filters.playbookIds = s.filters.playbookIds.filter((id) => id !== playbook.id);
+                    for (const session of s.backtestSessions) {
+                      if (session.playbookId === playbook.id) session.playbookId = undefined;
+                    }
+                  },
+                  { skipNotify: true },
+                );
                 handle.close();
                 toast(`Deleted playbook "${playbook.name}"`, 'info');
                 setRoute('playbooks');
+                if (getUI().selectedPlaybookId === playbook.id) {
+                  updateUI({ selectedPlaybookId: null });
+                }
               },
             },
             'Delete Playbook',
@@ -1325,62 +1397,103 @@ function renderDetailOverview(
   const equityHost = h('div', { style: { minHeight: '250px' } });
   const dowHost = h('div', { style: { minHeight: '250px' } });
 
-  const compareRows: { label: string; pb: string; acc: string; delta: string; positive: boolean }[] = [
+  const hasBothTrades = pbMetrics.totalTrades > 0 && accMetrics.totalTrades > 0;
+  const hasBothWins = pbMetrics.winningTrades > 0 && accMetrics.winningTrades > 0;
+  const hasBothLosses = pbMetrics.losingTrades > 0 && accMetrics.losingTrades > 0;
+  const pfComparable =
+    hasBothTrades &&
+    Number.isFinite(pbMetrics.profitFactor) &&
+    Number.isFinite(accMetrics.profitFactor) &&
+    pbMetrics.profitFactor < 99 &&
+    accMetrics.profitFactor < 99;
+  const holdDeltaRaw = pbMetrics.avgHoldMinutes - accMetrics.avgHoldMinutes;
+  const holdDeltaText =
+    Math.abs(holdDeltaRaw) < 0.005
+      ? '0m'
+      : `${holdDeltaRaw > 0 ? '+' : '-'}${formatDuration(Math.abs(holdDeltaRaw))}`;
+
+  const compareRows: { label: string; pb: string; acc: string; delta: string; tone: 'win' | 'loss' | 'neutral' }[] = [
     {
       label: 'Win Rate',
-      pb: formatPercent(pbMetrics.winRate, 1),
-      acc: formatPercent(accMetrics.winRate, 1),
-      delta: `${pbMetrics.winRate - accMetrics.winRate >= 0 ? '+' : ''}${(pbMetrics.winRate - accMetrics.winRate).toFixed(1)}%`,
-      positive: pbMetrics.winRate >= accMetrics.winRate,
+      pb: pbMetrics.totalTrades > 0 ? formatPercent(pbMetrics.winRate, 1) : '—',
+      acc: accMetrics.totalTrades > 0 ? formatPercent(accMetrics.winRate, 1) : '—',
+      delta: hasBothTrades
+        ? `${pbMetrics.winRate - accMetrics.winRate >= 0 ? '+' : ''}${(pbMetrics.winRate - accMetrics.winRate).toFixed(1)}%`
+        : '—',
+      tone: hasBothTrades ? (pbMetrics.winRate >= accMetrics.winRate ? 'win' : 'loss') : 'neutral',
     },
     {
       label: 'Profit Factor',
-      pb: formatProfitFactor(pbMetrics.profitFactor),
-      acc: formatProfitFactor(accMetrics.profitFactor),
-      delta: `${pbMetrics.profitFactor - accMetrics.profitFactor >= 0 ? '+' : ''}${(Math.min(pbMetrics.profitFactor, 99) - Math.min(accMetrics.profitFactor, 99)).toFixed(2)}`,
-      positive: pbMetrics.profitFactor >= accMetrics.profitFactor,
+      pb: pbMetrics.totalTrades > 0 ? formatProfitFactor(pbMetrics.profitFactor) : '—',
+      acc: accMetrics.totalTrades > 0 ? formatProfitFactor(accMetrics.profitFactor) : '—',
+      delta: pfComparable
+        ? `${pbMetrics.profitFactor - accMetrics.profitFactor >= 0 ? '+' : ''}${(pbMetrics.profitFactor - accMetrics.profitFactor).toFixed(2)}`
+        : '—',
+      tone: pfComparable
+        ? pbMetrics.profitFactor >= accMetrics.profitFactor
+          ? 'win'
+          : 'loss'
+        : 'neutral',
     },
     {
       label: 'Expectancy / Trade',
-      pb: fmtMoney(pbMetrics.expectancy, { signed: true }),
-      acc: fmtMoney(accMetrics.expectancy, { signed: true }),
-      delta: fmtMoney(pbMetrics.expectancy - accMetrics.expectancy, { signed: true }),
-      positive: pbMetrics.expectancy >= accMetrics.expectancy,
+      pb: pbMetrics.totalTrades > 0 ? fmtMoney(pbMetrics.expectancy, { signed: true }) : '—',
+      acc: accMetrics.totalTrades > 0 ? fmtMoney(accMetrics.expectancy, { signed: true }) : '—',
+      delta: hasBothTrades ? fmtMoney(pbMetrics.expectancy - accMetrics.expectancy, { signed: true }) : '—',
+      tone: hasBothTrades ? (pbMetrics.expectancy >= accMetrics.expectancy ? 'win' : 'loss') : 'neutral',
     },
     {
       label: 'Avg Realized R',
-      pb: formatR(pbMetrics.avgRealizedR, 2, true),
-      acc: formatR(accMetrics.avgRealizedR, 2, true),
-      delta: formatR(pbMetrics.avgRealizedR - accMetrics.avgRealizedR, 2, true),
-      positive: pbMetrics.avgRealizedR >= accMetrics.avgRealizedR,
+      pb: pbMetrics.totalTrades > 0 ? formatR(pbMetrics.avgRealizedR, 2, true) : '—',
+      acc: accMetrics.totalTrades > 0 ? formatR(accMetrics.avgRealizedR, 2, true) : '—',
+      delta: hasBothTrades ? formatR(pbMetrics.avgRealizedR - accMetrics.avgRealizedR, 2, true) : '—',
+      tone: hasBothTrades ? (pbMetrics.avgRealizedR >= accMetrics.avgRealizedR ? 'win' : 'loss') : 'neutral',
     },
     {
       label: 'Avg Win',
-      pb: fmtMoney(pbMetrics.avgWin, { compact: true }),
-      acc: fmtMoney(accMetrics.avgWin, { compact: true }),
-      delta: fmtMoney(pbMetrics.avgWin - accMetrics.avgWin, { compact: true, signed: true }),
-      positive: pbMetrics.avgWin >= accMetrics.avgWin,
+      pb: pbMetrics.winningTrades > 0 ? fmtMoney(pbMetrics.avgWin, { compact: true }) : '—',
+      acc: accMetrics.winningTrades > 0 ? fmtMoney(accMetrics.avgWin, { compact: true }) : '—',
+      delta: hasBothWins ? fmtMoney(pbMetrics.avgWin - accMetrics.avgWin, { compact: true, signed: true }) : '—',
+      tone: hasBothWins ? (pbMetrics.avgWin >= accMetrics.avgWin ? 'win' : 'loss') : 'neutral',
     },
     {
       label: 'Avg Loss',
-      pb: fmtMoney(-pbMetrics.avgLoss, { compact: true, signed: true }),
-      acc: fmtMoney(-accMetrics.avgLoss, { compact: true, signed: true }),
-      delta: pbMetrics.avgLoss <= accMetrics.avgLoss ? 'Tighter' : 'Wider',
-      positive: pbMetrics.avgLoss <= accMetrics.avgLoss,
+      pb: pbMetrics.losingTrades > 0 ? fmtMoney(-pbMetrics.avgLoss, { compact: true, signed: true }) : '—',
+      acc: accMetrics.losingTrades > 0 ? fmtMoney(-accMetrics.avgLoss, { compact: true, signed: true }) : '—',
+      delta: hasBothLosses
+        ? pbMetrics.avgLoss < accMetrics.avgLoss
+          ? 'Tighter'
+          : pbMetrics.avgLoss > accMetrics.avgLoss
+            ? 'Wider'
+            : 'Equal'
+        : '—',
+      tone: hasBothLosses
+        ? pbMetrics.avgLoss < accMetrics.avgLoss
+          ? 'win'
+          : pbMetrics.avgLoss > accMetrics.avgLoss
+            ? 'loss'
+            : 'neutral'
+        : 'neutral',
     },
     {
       label: 'Avg Hold Time',
-      pb: formatDuration(pbMetrics.avgHoldMinutes),
-      acc: formatDuration(accMetrics.avgHoldMinutes),
-      delta: formatDuration(Math.abs(pbMetrics.avgHoldMinutes - accMetrics.avgHoldMinutes)),
-      positive: pbMetrics.avgHoldMinutes >= accMetrics.avgHoldMinutes,
+      pb: pbMetrics.totalTrades > 0 ? formatDuration(pbMetrics.avgHoldMinutes) : '—',
+      acc: accMetrics.totalTrades > 0 ? formatDuration(accMetrics.avgHoldMinutes) : '—',
+      delta: hasBothTrades ? holdDeltaText : '—',
+      tone: 'neutral',
     },
     {
       label: 'Exit Efficiency',
-      pb: formatPercent(pbMetrics.avgExitEfficiency, 1),
-      acc: formatPercent(accMetrics.avgExitEfficiency, 1),
-      delta: `${pbMetrics.avgExitEfficiency - accMetrics.avgExitEfficiency >= 0 ? '+' : ''}${(pbMetrics.avgExitEfficiency - accMetrics.avgExitEfficiency).toFixed(1)}%`,
-      positive: pbMetrics.avgExitEfficiency >= accMetrics.avgExitEfficiency,
+      pb: pbMetrics.totalTrades > 0 ? formatPercent(pbMetrics.avgExitEfficiency, 1) : '—',
+      acc: accMetrics.totalTrades > 0 ? formatPercent(accMetrics.avgExitEfficiency, 1) : '—',
+      delta: hasBothTrades
+        ? `${pbMetrics.avgExitEfficiency - accMetrics.avgExitEfficiency >= 0 ? '+' : ''}${(pbMetrics.avgExitEfficiency - accMetrics.avgExitEfficiency).toFixed(1)}%`
+        : '—',
+      tone: hasBothTrades
+        ? pbMetrics.avgExitEfficiency >= accMetrics.avgExitEfficiency
+          ? 'win'
+          : 'loss'
+        : 'neutral',
     },
   ];
 
@@ -1395,7 +1508,7 @@ function renderDetailOverview(
             {
               type: 'button',
               className: 'tz-btn tz-btn-secondary tz-btn-sm',
-              onClick: () => updateFilters({ dateRangePreset: 'all', accountIds: [], assetClasses: [] }),
+              onClick: () => resetFilters(),
             },
             'Show All Time',
           ),
@@ -1494,7 +1607,20 @@ function renderDetailOverview(
                 h(
                   'td',
                   { className: 'text-right' },
-                  h('span', { className: clsx('tz-badge', row.positive ? 'tz-badge-win' : 'tz-badge-loss') }, row.delta),
+                  h(
+                    'span',
+                    {
+                      className: clsx(
+                        'tz-badge',
+                        row.tone === 'win'
+                          ? 'tz-badge-win'
+                          : row.tone === 'loss'
+                            ? 'tz-badge-loss'
+                            : 'tz-badge-neutral',
+                      ),
+                    },
+                    row.delta,
+                  ),
                 ),
               ),
             ),
@@ -1546,8 +1672,8 @@ function renderDetailOverview(
 function renderDetailRules(playbook: Playbook, pbTrades: Trade[], rerender: () => void): HTMLElement {
   const checkedSet = getCheckedSet(playbook.id);
   const totalRules = totalRuleCount(playbook);
-  const checkedCount = checkedSet.size;
-  const sessionCompliancePct = totalRules > 0 ? Math.min(100, Math.round((checkedCount / totalRules) * 100)) : 100;
+  const checkedCount = countValidCheckedRules(playbook, checkedSet);
+  const sessionCompliancePct = totalRules > 0 ? Math.min(100, Math.round((checkedCount / totalRules) * 100)) : 0;
 
   // Historical rule adherence proxy from trades linked to this playbook (mistake-free %)
   const cleanTrades = pbTrades.filter((t) => t.mistakes.length === 0);
@@ -1570,7 +1696,6 @@ function renderDetailRules(playbook: Playbook, pbTrades: Trade[], rerender: () =
         const target = s.playbooks.find((p) => p.id === playbook.id);
         if (target) target[group.key].push(val);
       });
-      rerender();
       toast(`Added rule to ${group.label}`, 'success');
     };
 
@@ -1652,7 +1777,19 @@ function renderDetailRules(playbook: Playbook, pbTrades: Trade[], rerender: () =
                     className: 'tz-btn tz-btn-ghost tz-btn-icon tz-btn-sm',
                     title: 'Delete rule',
                     onClick: () => {
-                      checkedSet.delete(key);
+                      const prefix = `${group.key}:`;
+                      const nextKeys: string[] = [];
+                      for (const existingKey of [...checkedSet]) {
+                        if (!existingKey.startsWith(prefix)) continue;
+                        const keyIdx = Number.parseInt(existingKey.slice(prefix.length), 10);
+                        checkedSet.delete(existingKey);
+                        if (Number.isInteger(keyIdx) && keyIdx >= 0 && keyIdx !== idx) {
+                          const shiftedIdx = keyIdx > idx ? keyIdx - 1 : keyIdx;
+                          nextKeys.push(`${prefix}${shiftedIdx}`);
+                        }
+                      }
+                      for (const nk of nextKeys) checkedSet.add(nk);
+
                       updateState((s) => {
                         const target = s.playbooks.find((p) => p.id === playbook.id);
                         if (target) target[group.key].splice(idx, 1);
@@ -1697,13 +1834,25 @@ function renderDetailRules(playbook: Playbook, pbTrades: Trade[], rerender: () =
             'div',
             { className: 'flex items-center justify-between' },
             h('span', { className: 'text-sm font-semibold text-primary' }, 'Pre-Trade Rule Compliance Checklist'),
-            h('span', { className: clsx('font-display font-bold num', sessionCompliancePct === 100 ? 'text-profit' : 'text-brand') }, `${sessionCompliancePct}%`),
+            h(
+              'span',
+              {
+                className: clsx(
+                  'font-display font-bold num',
+                  totalRules === 0 ? 'text-muted' : sessionCompliancePct === 100 ? 'text-profit' : 'text-brand',
+                ),
+              },
+              totalRules === 0 ? '—' : `${sessionCompliancePct}%`,
+            ),
           ),
           h(
             'div',
             { className: 'tz-progress tz-progress-lg' },
             h('div', {
-              className: clsx('tz-progress-bar', sessionCompliancePct === 100 ? 'tz-progress-profit' : 'tz-progress-brand'),
+              className: clsx(
+                'tz-progress-bar',
+                totalRules > 0 && sessionCompliancePct === 100 ? 'tz-progress-profit' : 'tz-progress-brand',
+              ),
               style: { width: `${sessionCompliancePct}%` },
             }),
           ),
@@ -1778,7 +1927,7 @@ function renderDetailExecutedTrades(
   const exportCsv = () => {
     const header = ['Date', 'Symbol', 'Asset', 'Side', 'Status', 'Qty', 'Duration (min)', 'Realized R', 'Exit Efficiency %', 'Mistakes', 'Net P&L'];
     const lines = visible.map((t) =>
-      [t.openTime.slice(0, 10), t.symbol, t.assetClass, t.side, t.status, t.quantity, t.durationMinutes, t.realizedR, t.zellaScale, t.mistakes.join('; '), t.netPnl]
+      [toDateKey(t.openTime), t.symbol, t.assetClass, t.side, t.status, t.quantity, t.durationMinutes, t.realizedR, t.zellaScale, t.mistakes.join('; '), t.netPnl]
         .map((v) => {
           const s = String(v);
           return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -1799,7 +1948,7 @@ function renderDetailExecutedTrades(
           h('span', { className: 'text-sm' }, `Showing ${pbTrades.length} of ${allPbTradesUnfiltered.length} trades due to active global filters.`),
           h(
             'button',
-            { type: 'button', className: 'tz-btn tz-btn-secondary tz-btn-sm', onClick: () => updateFilters({ dateRangePreset: 'all', accountIds: [], assetClasses: [] }) },
+            { type: 'button', className: 'tz-btn tz-btn-secondary tz-btn-sm', onClick: () => resetFilters() },
             'Clear Filters',
           ),
         )
@@ -2105,6 +2254,7 @@ function renderDetailAnalytics(playbook: Playbook, pbTrades: Trade[]): HTMLEleme
   const brokenTrades = pbTrades.filter((t) => t.mistakes.length > 0);
   const cleanM = computeDashboardMetrics(cleanTrades, 50000);
   const brokenM = computeDashboardMetrics(brokenTrades, 50000);
+  const hasBothAdherenceBuckets = cleanM.totalTrades > 0 && brokenM.totalTrades > 0;
 
   const byMistake = computeReportBreakdown(pbTrades, 'mistake', state.accounts, state.playbooks).filter((r) => r.key !== '__clean__');
   const byEmotion = computeReportBreakdown(pbTrades, 'emotion', state.accounts, state.playbooks);
@@ -2138,8 +2288,19 @@ function renderDetailAnalytics(playbook: Playbook, pbTrades: Trade[]): HTMLEleme
         ),
         h(
           'span',
-          { className: clsx('tz-badge', cleanM.winRate >= brokenM.winRate ? 'tz-badge-win' : 'tz-badge-warn') },
-          `Win Rate Edge: ${(cleanM.winRate - brokenM.winRate >= 0 ? '+' : '')}${(cleanM.winRate - brokenM.winRate).toFixed(1)}%`,
+          {
+            className: clsx(
+              'tz-badge',
+              !hasBothAdherenceBuckets
+                ? 'tz-badge-neutral'
+                : cleanM.winRate >= brokenM.winRate
+                  ? 'tz-badge-win'
+                  : 'tz-badge-warn',
+            ),
+          },
+          hasBothAdherenceBuckets
+            ? `Win Rate Edge: ${cleanM.winRate - brokenM.winRate >= 0 ? '+' : ''}${(cleanM.winRate - brokenM.winRate).toFixed(1)}%`
+            : 'Win Rate Edge: —',
         ),
       ),
       h(
@@ -2160,10 +2321,16 @@ function renderDetailAnalytics(playbook: Playbook, pbTrades: Trade[]): HTMLEleme
             },
             h('div', { className: 'text-2xs font-bold uppercase text-profit' }, `Rules Followed (Clean • ${cleanM.totalTrades} ${cleanM.totalTrades === 1 ? 'trade' : 'trades'})`),
             h('div', { className: 'flex items-baseline gap-3', style: { marginTop: '4px' } },
-              h('span', { className: 'font-display font-bold num text-profit', style: { fontSize: '1.35rem' } }, fmtMoney(cleanM.netPnl, { signed: true })),
-              h('span', { className: 'text-sm font-semibold num text-profit' }, `${formatPercent(cleanM.winRate, 1)} WR`),
+              h('span', { className: 'font-display font-bold num text-profit', style: { fontSize: '1.35rem' } }, cleanM.totalTrades > 0 ? fmtMoney(cleanM.netPnl, { signed: true }) : '—'),
+              h('span', { className: 'text-sm font-semibold num text-profit' }, cleanM.totalTrades > 0 ? `${formatPercent(cleanM.winRate, 1)} WR` : '— WR'),
             ),
-            h('div', { className: 'text-xs text-muted num', style: { marginTop: '4px' } }, `PF ${formatProfitFactor(cleanM.profitFactor)} • Avg ${formatR(cleanM.avgRealizedR, 2, true)} • Exp ${fmtMoney(cleanM.expectancy, { signed: true })}`),
+            h(
+              'div',
+              { className: 'text-xs text-muted num', style: { marginTop: '4px' } },
+              cleanM.totalTrades > 0
+                ? `PF ${formatProfitFactor(cleanM.profitFactor)} • Avg ${formatR(cleanM.avgRealizedR, 2, true)} • Exp ${fmtMoney(cleanM.expectancy, { signed: true })}`
+                : 'No clean trades in current filter',
+            ),
           ),
           h(
             'div',
@@ -2177,10 +2344,16 @@ function renderDetailAnalytics(playbook: Playbook, pbTrades: Trade[]): HTMLEleme
             },
             h('div', { className: 'text-2xs font-bold uppercase text-loss' }, `Rules Broken (Mistake-Tagged • ${brokenM.totalTrades} ${brokenM.totalTrades === 1 ? 'trade' : 'trades'})`),
             h('div', { className: 'flex items-baseline gap-3', style: { marginTop: '4px' } },
-              h('span', { className: 'font-display font-bold num text-loss', style: { fontSize: '1.35rem' } }, fmtMoney(brokenM.netPnl, { signed: true })),
-              h('span', { className: 'text-sm font-semibold num text-loss' }, `${formatPercent(brokenM.winRate, 1)} WR`),
+              h('span', { className: 'font-display font-bold num text-loss', style: { fontSize: '1.35rem' } }, brokenM.totalTrades > 0 ? fmtMoney(brokenM.netPnl, { signed: true }) : '—'),
+              h('span', { className: 'text-sm font-semibold num text-loss' }, brokenM.totalTrades > 0 ? `${formatPercent(brokenM.winRate, 1)} WR` : '— WR'),
             ),
-            h('div', { className: 'text-xs text-muted num', style: { marginTop: '4px' } }, `PF ${formatProfitFactor(brokenM.profitFactor)} • Avg ${formatR(brokenM.avgRealizedR, 2, true)} • Exp ${fmtMoney(brokenM.expectancy, { signed: true })}`),
+            h(
+              'div',
+              { className: 'text-xs text-muted num', style: { marginTop: '4px' } },
+              brokenM.totalTrades > 0
+                ? `PF ${formatProfitFactor(brokenM.profitFactor)} • Avg ${formatR(brokenM.avgRealizedR, 2, true)} • Exp ${fmtMoney(brokenM.expectancy, { signed: true })}`
+                : 'No mistake-tagged trades in current filter',
+            ),
           ),
         ),
         adherenceHost,
@@ -2235,31 +2408,31 @@ function renderDetailAnalytics(playbook: Playbook, pbTrades: Trade[]): HTMLEleme
         [
           {
             label: 'Win Rate',
-            lossVal: brokenM.winRate,
-            winVal: cleanM.winRate,
-            lossLabel: formatPercent(brokenM.winRate, 1),
-            winLabel: formatPercent(cleanM.winRate, 1),
+            lossVal: brokenM.totalTrades > 0 ? brokenM.winRate : 0,
+            winVal: cleanM.totalTrades > 0 ? cleanM.winRate : 0,
+            lossLabel: brokenM.totalTrades > 0 ? formatPercent(brokenM.winRate, 1) : '—',
+            winLabel: cleanM.totalTrades > 0 ? formatPercent(cleanM.winRate, 1) : '—',
           },
           {
-            label: 'Expectancy',
-            lossVal: Math.abs(brokenM.expectancy),
-            winVal: Math.abs(cleanM.expectancy),
-            lossLabel: fmtMoney(brokenM.expectancy, { signed: true }),
-            winLabel: fmtMoney(cleanM.expectancy, { signed: true }),
+            label: 'Expectancy (+)',
+            lossVal: brokenM.totalTrades > 0 ? Math.max(0, brokenM.expectancy) : 0,
+            winVal: cleanM.totalTrades > 0 ? Math.max(0, cleanM.expectancy) : 0,
+            lossLabel: brokenM.totalTrades > 0 ? fmtMoney(brokenM.expectancy, { signed: true }) : '—',
+            winLabel: cleanM.totalTrades > 0 ? fmtMoney(cleanM.expectancy, { signed: true }) : '—',
           },
           {
             label: 'Profit Factor',
-            lossVal: Math.min(brokenM.profitFactor, 10),
-            winVal: Math.min(cleanM.profitFactor, 10),
-            lossLabel: formatProfitFactor(brokenM.profitFactor),
-            winLabel: formatProfitFactor(cleanM.profitFactor),
+            lossVal: brokenM.totalTrades > 0 ? Math.min(brokenM.profitFactor, 10) : 0,
+            winVal: cleanM.totalTrades > 0 ? Math.min(cleanM.profitFactor, 10) : 0,
+            lossLabel: brokenM.totalTrades > 0 ? formatProfitFactor(brokenM.profitFactor) : '—',
+            winLabel: cleanM.totalTrades > 0 ? formatProfitFactor(cleanM.profitFactor) : '—',
           },
           {
             label: 'Exit Efficiency',
-            lossVal: brokenM.avgExitEfficiency,
-            winVal: cleanM.avgExitEfficiency,
-            lossLabel: `${brokenM.avgExitEfficiency.toFixed(0)}%`,
-            winLabel: `${cleanM.avgExitEfficiency.toFixed(0)}%`,
+            lossVal: brokenM.totalTrades > 0 ? brokenM.avgExitEfficiency : 0,
+            winVal: cleanM.totalTrades > 0 ? cleanM.avgExitEfficiency : 0,
+            lossLabel: brokenM.totalTrades > 0 ? `${brokenM.avgExitEfficiency.toFixed(0)}%` : '—',
+            winLabel: cleanM.totalTrades > 0 ? `${cleanM.avgExitEfficiency.toFixed(0)}%` : '—',
           },
         ],
         { lossHeader: 'Rules Broken', winHeader: 'Rules Followed', barHeight: 9 },

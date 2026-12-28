@@ -36,7 +36,7 @@
   --text-primary: #111827;
   --text-secondary: #4b5563;
   --text-muted: #6b7280;
-  --text-subtle: #9ca3af;
+  --text-subtle: #6b7280;
   --text-inverse: #ffffff;
 
   /* Borders */
@@ -55,7 +55,7 @@
 
   /* Semantic Trading Colors */
   --profit: #10b981;
-  --profit-strong: #059669;
+  --profit-strong: #047857;
   --profit-bg: #ecfdf5;
   --profit-soft: rgba(16, 185, 129, 0.12);
   --profit-border: #a7f3d0;
@@ -213,18 +213,18 @@
   --text-primary: #f3f4f6;
   --text-secondary: #b5bdcb;
   --text-muted: #8a94a6;
-  --text-subtle: #647084;
+  --text-subtle: #8a94a6;
   --text-inverse: #0d1017;
 
   /* Crisp Neutral Borders */
   --border: #262c3d;
   --border-subtle: #1e2433;
   --border-strong: #353d54;
-  --border-focus: #6f60ff;
+  --border-focus: #7c6eff;
 
   /* Brand Indigo */
-  --brand: #6f60ff;
-  --brand-hover: #5b4af6;
+  --brand: #7c6eff;
+  --brand-hover: #6f60ff;
   --brand-soft: rgba(91, 74, 246, 0.16);
   --brand-border: rgba(111, 96, 255, 0.34);
   --brand-text: #a5b4fc;

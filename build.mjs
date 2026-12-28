@@ -23,10 +23,20 @@ function formatBytes(bytes) {
 
 function resolveBunBinary() {
   try {
-    return execFileSync('which', ['bun'], { encoding: 'utf8' }).trim() || 'bun';
+    const resolved = execFileSync('which', ['bun'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (resolved) return resolved;
   } catch {
-    return 'bun';
+    // Not on PATH
   }
+  const home = process.env.HOME;
+  if (home) {
+    const candidate = path.join(home, '.bun', 'bin', 'bun');
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
 }
 
 async function copyDirIfExists(srcDir, destDir) {
@@ -46,11 +56,19 @@ async function copyDirIfExists(srcDir, destDir) {
 
 async function build() {
   const started = Date.now();
+  const bunBin = resolveBunBinary();
+  if (!bunBin) {
+    console.error(
+      '[build] Error: `bun` binary not found in PATH or ~/.bun/bin/bun.\n' +
+        '        Install Bun (https://bun.sh) and retry `npm run build`.'
+    );
+    process.exit(1);
+  }
+
   await fs.rm(DIST_DIR, { recursive: true, force: true });
   await fs.mkdir(DIST_DIR, { recursive: true });
 
   // 1. Bundle & minify TypeScript entrypoint using bun build (zero external deps)
-  const bunBin = resolveBunBinary();
   const entryPath = path.join(__dirname, 'src', 'main.ts');
   const outJsPath = path.join(DIST_DIR, 'app.js');
   execFileSync(

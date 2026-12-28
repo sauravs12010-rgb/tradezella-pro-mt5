@@ -80,10 +80,11 @@ let sessions: ChatSession[] = loadSessions();
 let activeSessionId: string = sessions[0]?.id ?? '';
 let isThinking = false;
 let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+let timerGeneration = 0;
 
 function loadSessions(): ChatSession[] {
   try {
-    const raw = sessionStorage.getItem(SESSION_KEY);
+    const raw = localStorage.getItem(SESSION_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as ChatSession[];
       if (Array.isArray(parsed) && parsed.length > 0) return parsed;
@@ -102,7 +103,7 @@ function loadSessions(): ChatSession[] {
 
 function saveSessions(): void {
   try {
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify(sessions.slice(0, 15)));
+    localStorage.setItem(SESSION_KEY, JSON.stringify(sessions.slice(0, 15)));
   } catch {
     // Ignore quota errors
   }
@@ -126,11 +127,16 @@ function ensureActiveSession(): ChatSession {
   return s;
 }
 
+function formatInlineListItem(raw: string): string {
+  const collapsed = raw.replace(/\r?\n+/g, ' ').trim();
+  return formatSafeHtml(collapsed).replace(/<\/?p>/g, '');
+}
+
 function getContextualActions(category: ZellaAIResponse['category']): { label: string; route: RouteId; reportTab?: string; ic: string }[] {
   switch (category) {
     case 'time_analysis':
       return [
-        { label: 'Open Date & Time Reports', route: 'reports', reportTab: 'time', ic: 'bar-chart-3' },
+        { label: 'Open Date & Time Reports', route: 'reports', reportTab: 'datetime', ic: 'bar-chart-3' },
         { label: 'Configure Risk Agent', route: 'agents', ic: 'bot' },
       ];
     case 'playbook_analysis':
@@ -206,12 +212,21 @@ export function renderZellaAIPage(container: HTMLElement): () => void {
 
   let scrollRef: HTMLElement | null = null;
   let inputRef: HTMLInputElement | null = null;
+  let gridRef: HTMLElement | null = null;
+
+  const applyResponsiveLayout = () => {
+    if (!gridRef) return;
+    gridRef.style.gridTemplateColumns =
+      window.innerWidth <= 920 ? 'minmax(0, 1fr)' : 'minmax(240px, 280px) minmax(0, 1fr)';
+  };
+  window.addEventListener('resize', applyResponsiveLayout);
 
   const sendPrompt = (rawText: string) => {
     const query = rawText.trim();
     if (!query || isThinking) return;
 
     const session = ensureActiveSession();
+    const targetSessionId = session.id;
     if (session.messages.length === 0) {
       session.title = query.length > 36 ? `${query.slice(0, 36)}…` : query;
     }
@@ -225,10 +240,22 @@ export function renderZellaAIPage(container: HTMLElement): () => void {
     isThinking = true;
     renderView();
 
-    if (pendingTimer) clearTimeout(pendingTimer);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    const gen = ++timerGeneration;
     pendingTimer = setTimeout(() => {
       pendingTimer = null;
+      if (gen !== timerGeneration) return;
+      const targetSession = sessions.find((item) => item.id === targetSessionId);
+      if (!targetSession) {
+        isThinking = false;
+        renderView();
+        return;
+      }
       const state = getState();
+      const privacy = state.settings.privacyMode || state.settings.defaultViewMode === 'privacy';
       const filteredTrades = getFilteredTrades(false);
       const response = generateZellaAIResponse(
         query,
@@ -236,8 +263,13 @@ export function renderZellaAIPage(container: HTMLElement): () => void {
         state.journalEntries,
         state.playbooks,
         state.propAccounts,
+        {
+          currency: state.settings.currency,
+          privacy,
+          initialBalance: getActiveAccountInitialBalance(),
+        },
       );
-      session.messages.push({
+      targetSession.messages.push({
         id: response.id,
         role: 'assistant',
         response,
@@ -384,7 +416,7 @@ export function renderZellaAIPage(container: HTMLElement): () => void {
               { style: { margin: '0', paddingLeft: '18px', display: 'flex', flexDirection: 'column', gap: '4px' } },
               ...resp.insights.map((ins) => {
                 const li = h('li', { className: 'text-xs text-secondary' });
-                setHtml(li, formatSafeHtml(ins).replace(/^<p>|<\/p>$/g, ''));
+                setHtml(li, formatInlineListItem(ins));
                 return li;
               }),
             ),
@@ -410,7 +442,7 @@ export function renderZellaAIPage(container: HTMLElement): () => void {
               { style: { margin: '0', paddingLeft: '16px', display: 'flex', flexDirection: 'column', gap: '4px' } },
               ...resp.recommendations.map((rec) => {
                 const li = h('li', { className: 'text-xs text-primary' });
-                setHtml(li, formatSafeHtml(rec).replace(/^<p>|<\/p>$/g, ''));
+                setHtml(li, formatInlineListItem(rec));
                 return li;
               }),
             ),
@@ -551,6 +583,14 @@ export function renderZellaAIPage(container: HTMLElement): () => void {
                     className: 'tz-btn tz-btn-ghost tz-btn-icon tz-btn-sm',
                     title: 'Delete conversation',
                     onClick: () => {
+                      if (isThinking && sess.id === activeSessionId) {
+                        timerGeneration += 1;
+                        if (pendingTimer) {
+                          clearTimeout(pendingTimer);
+                          pendingTimer = null;
+                        }
+                        isThinking = false;
+                      }
                       sessions = sessions.filter((x) => x.id !== sess.id);
                       if (activeSessionId === sess.id) activeSessionId = sessions[0]?.id ?? '';
                       saveSessions();
@@ -795,10 +835,8 @@ export function renderZellaAIPage(container: HTMLElement): () => void {
     );
 
     // Responsive fallback for narrow screens
-    if (window.innerWidth <= 920) {
-      const grid = page.firstElementChild as HTMLElement;
-      if (grid) grid.style.gridTemplateColumns = 'minmax(0, 1fr)';
-    }
+    gridRef = page.firstElementChild as HTMLElement | null;
+    applyResponsiveLayout();
 
     container.appendChild(page);
     if (scrollRef) scrollRef.scrollTop = scrollRef.scrollHeight;
@@ -807,10 +845,13 @@ export function renderZellaAIPage(container: HTMLElement): () => void {
 
   renderView();
   return () => {
+    timerGeneration += 1;
     if (pendingTimer) {
       clearTimeout(pendingTimer);
       pendingTimer = null;
     }
+    isThinking = false;
+    window.removeEventListener('resize', applyResponsiveLayout);
     destroyCharts();
   };
 }
@@ -936,6 +977,7 @@ export function renderAgentsPage(container: HTMLElement): () => void {
                     triggerRule: ruleIn.value.trim() || 'Custom rule condition evaluated after every trade import.',
                     actionMessage: msgIn.value.trim() || 'Pause and verify your playbook checklist before entering.',
                     triggersCount: 0,
+                    isCustom: true,
                     alerts: [
                       {
                         id: `al-${Date.now()}`,
@@ -1050,11 +1092,13 @@ export function renderAgentsPage(container: HTMLElement): () => void {
             type: 'checkbox',
             checked: agent.active,
             onChange: () => {
+              const nextActive = !agent.active;
               updateState((s) => {
                 const target = s.aiAgents.find((a) => a.id === agent.id);
-                if (target) target.active = !target.active;
+                if (target) target.active = nextActive;
               });
-              toast(`${agent.name} ${agent.active ? 'paused' : 'activated'}`, 'info');
+              renderContent();
+              toast(`${agent.name} ${nextActive ? 'activated' : 'paused'}`, 'info');
             },
           });
 
@@ -1144,7 +1188,7 @@ export function renderAgentsPage(container: HTMLElement): () => void {
                   icon('edit-3', 12),
                   'Edit',
                 ),
-                agent.category === 'Custom'
+                (agent.isCustom ?? agent.id.startsWith('agent-custom-'))
                   ? h(
                       'button',
                       {

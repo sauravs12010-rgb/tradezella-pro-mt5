@@ -25,7 +25,25 @@ struct OrderSlTp
    double tp;
 };
 
+//--- Deal reference used for deduplication and position-grouped batching
+struct DealRef
+{
+   ulong    ticket;
+   long     posId;
+   datetime time;
+};
+
+//--- Cached entry commission/fee totals per open positionId
+struct PosCommFee
+{
+   long   posId;
+   double commission;
+   double fee;
+};
+
 //--- Bridge runtime state
+string   g_serverUrl       = "";
+string   g_apiKey          = "";
 string   g_status          = "Initializing...";
 string   g_lastErrorText   = "";
 datetime g_lastSyncTime    = 0;
@@ -42,6 +60,61 @@ int      g_lastImported    = 0;
 int      g_lastUpdated     = 0;
 int      g_lastSkipped     = 0;
 int      g_consecutiveErrs = 0;
+
+//+------------------------------------------------------------------+
+//| Helper: Trim leading and trailing whitespace                     |
+//+------------------------------------------------------------------+
+string TrimString(const string s)
+{
+   string out = s;
+   StringTrimLeft(out);
+   StringTrimRight(out);
+   return out;
+}
+
+//+------------------------------------------------------------------+
+//| Helper: Refresh trimmed URL / API key strings                    |
+//+------------------------------------------------------------------+
+void RefreshConfigStrings()
+{
+   g_serverUrl = TrimString(InpServerUrl);
+   g_apiKey    = TrimString(InpApiKey);
+}
+
+//+------------------------------------------------------------------+
+//| Helper: Current broker server time with fallback to TimeCurrent  |
+//+------------------------------------------------------------------+
+datetime GetServerNow()
+{
+   datetime now = TimeTradeServer();
+   if(now <= 0)
+      now = TimeCurrent();
+   return now;
+}
+
+//+------------------------------------------------------------------+
+//| Helper: Format positionId, returning "" instead of "0"           |
+//+------------------------------------------------------------------+
+string FormatPositionId(const long posId)
+{
+   if(posId <= 0)
+      return "";
+   return IntegerToString(posId);
+}
+
+//+------------------------------------------------------------------+
+//| Helper: Capped exponential backoff (5s, 10s, 20s, 40s, max 60s)  |
+//+------------------------------------------------------------------+
+ulong GetRetryBackoffMs()
+{
+   if(g_consecutiveErrs <= 0)
+      return 0;
+   int exp = MathMin(g_consecutiveErrs - 1, 4);
+   int sec = 5 * (1 << exp);
+   if(sec > 60)
+      sec = 60;
+   return (ulong)sec * 1000;
+}
 
 //+------------------------------------------------------------------+
 //| Helper: Extract base origin (scheme://host[:port]) for error msg |
@@ -198,37 +271,63 @@ string DealEntryToString(const long entry)
 int ParseJsonIntField(const string json, const string fieldName, const int fallback = 0)
 {
    string needle = "\"" + fieldName + "\"";
-   int pos = StringFind(json, needle);
-   if(pos < 0)
-      return fallback;
-   pos = StringFind(json, ":", pos + StringLen(needle));
-   if(pos < 0)
-      return fallback;
-   pos++;
+   int needleLen = StringLen(needle);
    int len = StringLen(json);
-   while(pos < len)
+   int searchFrom = 0;
+
+   while(searchFrom < len)
    {
-      ushort ch = StringGetCharacter(json, pos);
-      if(ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')
-         pos++;
-      else
-         break;
-   }
-   string numStr = "";
-   while(pos < len)
-   {
-      ushort ch = StringGetCharacter(json, pos);
-      if((ch >= '0' && ch <= '9') || (ch == '-' && numStr == ""))
+      int pos = StringFind(json, needle, searchFrom);
+      if(pos < 0)
+         return fallback;
+
+      int cur = pos + needleLen;
+      while(cur < len)
       {
-         numStr += ShortToString(ch);
-         pos++;
+         ushort ws = StringGetCharacter(json, cur);
+         if(ws == ' ' || ws == '\t' || ws == '\r' || ws == '\n')
+            cur++;
+         else
+            break;
       }
-      else
-         break;
+
+      if(cur >= len || StringGetCharacter(json, cur) != ':')
+      {
+         searchFrom = pos + needleLen;
+         continue;
+      }
+
+      cur++; // skip ':'
+      while(cur < len)
+      {
+         ushort ws = StringGetCharacter(json, cur);
+         if(ws == ' ' || ws == '\t' || ws == '\r' || ws == '\n')
+            cur++;
+         else
+            break;
+      }
+
+      string numStr = "";
+      while(cur < len)
+      {
+         ushort ch = StringGetCharacter(json, cur);
+         if((ch >= '0' && ch <= '9') || (ch == '-' && numStr == ""))
+         {
+            numStr += ShortToString(ch);
+            cur++;
+         }
+         else
+            break;
+      }
+
+      if(numStr == "" || numStr == "-")
+      {
+         searchFrom = cur;
+         continue;
+      }
+      return (int)StringToInteger(numStr);
    }
-   if(numStr == "" || numStr == "-")
-      return fallback;
-   return (int)StringToInteger(numStr);
+   return fallback;
 }
 
 //+------------------------------------------------------------------+
@@ -265,9 +364,125 @@ string BuildAccountJson()
 }
 
 //+------------------------------------------------------------------+
+//| Lookup cached entry commission/fee for a positionId              |
+//+------------------------------------------------------------------+
+void LookupPosCommFee(const PosCommFee &cache[], const int count, const long posId, double &outComm, double &outFee)
+{
+   outComm = 0.0;
+   outFee  = 0.0;
+   if(posId <= 0 || count <= 0)
+      return;
+   for(int i = 0; i < count; i++)
+   {
+      if(cache[i].posId == posId)
+      {
+         outComm = cache[i].commission;
+         outFee  = cache[i].fee;
+         return;
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Collect unique positive positionIds from currently open trades   |
+//+------------------------------------------------------------------+
+int CollectOpenPositionIds(long &outPosIds[])
+{
+   if(ArrayResize(outPosIds, 0) < 0)
+      return -1;
+   if(!InpSendOpenPositions)
+      return 0;
+
+   int total = PositionsTotal();
+   if(total <= 0)
+      return 0;
+
+   if(ArrayResize(outPosIds, total) < 0)
+      return -1;
+
+   int count = 0;
+   for(int i = 0; i < total; i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0)
+         continue;
+      long posId = PositionGetInteger(POSITION_IDENTIFIER);
+      if(posId <= 0)
+         continue;
+      bool dup = false;
+      for(int j = 0; j < count; j++)
+      {
+         if(outPosIds[j] == posId)
+         {
+            dup = true;
+            break;
+         }
+      }
+      if(!dup)
+      {
+         outPosIds[count] = posId;
+         count++;
+      }
+   }
+   if(count < total)
+   {
+      if(ArrayResize(outPosIds, count) < 0)
+         return -1;
+   }
+   return count;
+}
+
+//+------------------------------------------------------------------+
+//| Accumulate entry commission/fee from currently selected history  |
+//+------------------------------------------------------------------+
+bool AddEntryCostsFromSelectedHistory(const long posId, PosCommFee &cache[], int &count)
+{
+   if(posId <= 0)
+      return true;
+   int total = HistoryDealsTotal();
+   double comm = 0.0;
+   double fee  = 0.0;
+   bool foundEntry = false;
+
+   for(int i = 0; i < total; i++)
+   {
+      ulong dticket = HistoryDealGetTicket(i);
+      if(dticket == 0)
+         continue;
+      if(HistoryDealGetInteger(dticket, DEAL_ENTRY) == DEAL_ENTRY_IN)
+      {
+         comm += HistoryDealGetDouble(dticket, DEAL_COMMISSION);
+         fee  += HistoryDealGetDouble(dticket, DEAL_FEE);
+         foundEntry = true;
+      }
+   }
+
+   if(!foundEntry)
+      return true;
+
+   for(int i = 0; i < count; i++)
+   {
+      if(cache[i].posId == posId)
+      {
+         cache[i].commission = comm;
+         cache[i].fee        = fee;
+         return true;
+      }
+   }
+
+   if(ArrayResize(cache, count + 1, 32) < 0)
+      return false;
+   cache[count].posId      = posId;
+   cache[count].commission = comm;
+   cache[count].fee        = fee;
+   count++;
+   return true;
+}
+
+//+------------------------------------------------------------------+
 //| Build JSON Array for Open Positions                              |
 //+------------------------------------------------------------------+
-string BuildPositionsJson(int &outCount)
+string BuildPositionsJson(int &outCount, const PosCommFee &commCache[], const int commCount)
 {
    outCount = 0;
    if(!InpSendOpenPositions)
@@ -297,12 +512,16 @@ string BuildPositionsJson(int &outCount)
       string   comment     = PositionGetString(POSITION_COMMENT);
       long     magic       = PositionGetInteger(POSITION_MAGIC);
 
+      double entryComm = 0.0;
+      double entryFee  = 0.0;
+      LookupPosCommFee(commCache, commCount, posId, entryComm, entryFee);
+
       if(!first) json += ",";
       first = false;
 
       json += "{";
       json += "\"ticket\":\""       + StringFormat("%I64u", ticket) + "\",";
-      json += "\"positionId\":\""   + IntegerToString(posId) + "\",";
+      json += "\"positionId\":\""   + FormatPositionId(posId) + "\",";
       json += "\"symbol\":\""       + JsonEscape(symbol) + "\",";
       json += "\"type\":\""         + ((ptype == POSITION_TYPE_SELL) ? "sell" : "buy") + "\",";
       json += "\"volume\":"         + FormatJsonDouble(volume, 4) + ",";
@@ -312,7 +531,8 @@ string BuildPositionsJson(int &outCount)
       json += "\"tp\":"             + FormatJsonDouble(tp, 8) + ",";
       json += "\"profit\":"         + FormatJsonDouble(profit, 2) + ",";
       json += "\"swap\":"           + FormatJsonDouble(swap, 2) + ",";
-      json += "\"commission\":0,";
+      json += "\"commission\":"     + FormatJsonDouble(entryComm, 2) + ",";
+      json += "\"fee\":"            + FormatJsonDouble(entryFee, 2) + ",";
       json += "\"openTime\":\""     + FormatTimestamp(openTime) + "\",";
       json += "\"comment\":\""      + JsonEscape(comment) + "\",";
       json += "\"magic\":"          + IntegerToString(magic);
@@ -351,6 +571,32 @@ void SortOrderCache(OrderSlTp &arr[], const int left, const int right)
 }
 
 //+------------------------------------------------------------------+
+//| Sort and deduplicate OrderSlTp cache by ticket                   |
+//+------------------------------------------------------------------+
+int DedupeOrderCache(OrderSlTp &cache[], const int count)
+{
+   if(count <= 1)
+      return count;
+   SortOrderCache(cache, 0, count - 1);
+   int writeIdx = 1;
+   for(int i = 1; i < count; i++)
+   {
+      if(cache[i].ticket != cache[writeIdx - 1].ticket)
+      {
+         if(writeIdx != i)
+            cache[writeIdx] = cache[i];
+         writeIdx++;
+      }
+   }
+   if(writeIdx < count)
+   {
+      if(ArrayResize(cache, writeIdx) < 0)
+         return -1;
+   }
+   return writeIdx;
+}
+
+//+------------------------------------------------------------------+
 //| Binary search OrderSlTp cache by order ticket                    |
 //+------------------------------------------------------------------+
 bool LookupOrderSlTp(const OrderSlTp &arr[], const int count, const ulong ticket, double &outSl, double &outTp)
@@ -380,6 +626,43 @@ bool LookupOrderSlTp(const OrderSlTp &arr[], const int count, const ulong ticket
 }
 
 //+------------------------------------------------------------------+
+//| Append order SL/TP entries from currently selected history       |
+//+------------------------------------------------------------------+
+bool AppendOrderSlTpCache(OrderSlTp &cache[], int &count)
+{
+   int totalOrders = HistoryOrdersTotal();
+   if(totalOrders <= 0)
+      return true;
+
+   int cap = ArraySize(cache);
+   if(count + totalOrders > cap)
+   {
+      if(ArrayResize(cache, count + totalOrders, 256) < 0)
+      {
+         Print("[TradeZellaBridge] ERROR: ArrayResize failed for order SL/TP cache.");
+         return false;
+      }
+   }
+
+   for(int i = 0; i < totalOrders; i++)
+   {
+      ulong orderTicket = HistoryOrderGetTicket(i);
+      if(orderTicket == 0)
+         continue;
+      double sl = HistoryOrderGetDouble(orderTicket, ORDER_SL);
+      double tp = HistoryOrderGetDouble(orderTicket, ORDER_TP);
+      if(sl > 0.0 || tp > 0.0)
+      {
+         cache[count].ticket = orderTicket;
+         cache[count].sl     = sl;
+         cache[count].tp     = tp;
+         count++;
+      }
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
 //| Build order SL/TP lookup cache from currently selected history   |
 //+------------------------------------------------------------------+
 int BuildOrderSlTpCache(OrderSlTp &cache[])
@@ -387,11 +670,20 @@ int BuildOrderSlTpCache(OrderSlTp &cache[])
    int totalOrders = HistoryOrdersTotal();
    if(totalOrders <= 0)
    {
-      ArrayResize(cache, 0);
+      if(ArrayResize(cache, 0) < 0)
+      {
+         Print("[TradeZellaBridge] ERROR: ArrayResize(cache, 0) failed.");
+         return -1;
+      }
       return 0;
    }
 
-   ArrayResize(cache, totalOrders);
+   if(ArrayResize(cache, totalOrders) < 0)
+   {
+      Print("[TradeZellaBridge] ERROR: ArrayResize(cache, ", totalOrders, ") failed.");
+      return -1;
+   }
+
    int count = 0;
    for(int i = 0; i < totalOrders; i++)
    {
@@ -410,10 +702,165 @@ int BuildOrderSlTpCache(OrderSlTp &cache[])
    }
 
    if(count < totalOrders)
-      ArrayResize(cache, count);
+   {
+      if(ArrayResize(cache, count) < 0)
+      {
+         Print("[TradeZellaBridge] ERROR: ArrayResize shrink failed for order SL/TP cache.");
+         return -1;
+      }
+   }
    if(count > 1)
       SortOrderCache(cache, 0, count - 1);
    return count;
+}
+
+//+------------------------------------------------------------------+
+//| Sort DealRef array by ticket for fast deduplication              |
+//+------------------------------------------------------------------+
+void SortDealRefsByTicket(DealRef &arr[], const int left, const int right)
+{
+   int i = left;
+   int j = right;
+   ulong pivot = arr[(left + right) / 2].ticket;
+
+   while(i <= j)
+   {
+      while(arr[i].ticket < pivot) i++;
+      while(arr[j].ticket > pivot) j--;
+      if(i <= j)
+      {
+         DealRef tmp = arr[i];
+         arr[i] = arr[j];
+         arr[j] = tmp;
+         i++;
+         j--;
+      }
+   }
+   if(left < j)  SortDealRefsByTicket(arr, left, j);
+   if(i < right) SortDealRefsByTicket(arr, i, right);
+}
+
+//+------------------------------------------------------------------+
+//| Compare two DealRef entries to group positive positionIds first  |
+//+------------------------------------------------------------------+
+int CompareDealRefForBatching(const DealRef &a, const DealRef &b)
+{
+   bool aHasPos = (a.posId > 0);
+   bool bHasPos = (b.posId > 0);
+   if(aHasPos && !bHasPos) return -1;
+   if(!aHasPos && bHasPos) return 1;
+   if(aHasPos && bHasPos && a.posId != b.posId)
+      return (a.posId < b.posId) ? -1 : 1;
+   if(a.time != b.time)
+      return (a.time < b.time) ? -1 : 1;
+   if(a.ticket != b.ticket)
+      return (a.ticket < b.ticket) ? -1 : 1;
+   return 0;
+}
+
+//+------------------------------------------------------------------+
+//| Sort DealRef array by (hasPos, posId, time, ticket)              |
+//+------------------------------------------------------------------+
+void SortDealRefsForBatching(DealRef &arr[], const int left, const int right)
+{
+   int i = left;
+   int j = right;
+   DealRef pivot = arr[(left + right) / 2];
+
+   while(i <= j)
+   {
+      while(CompareDealRefForBatching(arr[i], pivot) < 0) i++;
+      while(CompareDealRefForBatching(arr[j], pivot) > 0) j--;
+      if(i <= j)
+      {
+         DealRef tmp = arr[i];
+         arr[i] = arr[j];
+         arr[j] = tmp;
+         i++;
+         j--;
+      }
+   }
+   if(left < j)  SortDealRefsForBatching(arr, left, j);
+   if(i < right) SortDealRefsForBatching(arr, i, right);
+}
+
+//+------------------------------------------------------------------+
+//| Deduplicate DealRef array by ticket                              |
+//+------------------------------------------------------------------+
+int DedupeDealRefs(DealRef &arr[], const int count)
+{
+   if(count <= 1)
+      return count;
+   SortDealRefsByTicket(arr, 0, count - 1);
+   int writeIdx = 1;
+   for(int i = 1; i < count; i++)
+   {
+      if(arr[i].ticket != arr[writeIdx - 1].ticket)
+      {
+         if(writeIdx != i)
+            arr[writeIdx] = arr[i];
+         writeIdx++;
+      }
+   }
+   if(writeIdx < count)
+   {
+      if(ArrayResize(arr, writeIdx) < 0)
+         return -1;
+   }
+   return writeIdx;
+}
+
+//+------------------------------------------------------------------+
+//| Append deals from currently selected history into DealRef array  |
+//+------------------------------------------------------------------+
+bool AppendDealsFromSelectedHistory(DealRef &refs[], int &count)
+{
+   int total = HistoryDealsTotal();
+   if(total <= 0)
+      return true;
+   int cap = ArraySize(refs);
+   if(count + total > cap)
+   {
+      if(ArrayResize(refs, count + total, 256) < 0)
+         return false;
+   }
+   for(int i = 0; i < total; i++)
+   {
+      ulong ticket = HistoryDealGetTicket(i);
+      if(ticket == 0)
+         continue;
+      refs[count].ticket = ticket;
+      refs[count].posId  = HistoryDealGetInteger(ticket, DEAL_POSITION_ID);
+      refs[count].time   = (datetime)HistoryDealGetInteger(ticket, DEAL_TIME);
+      count++;
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Sort long array ascending                                        |
+//+------------------------------------------------------------------+
+void SortLongs(long &arr[], const int left, const int right)
+{
+   int i = left;
+   int j = right;
+   long pivot = arr[(left + right) / 2];
+
+   while(i <= j)
+   {
+      while(arr[i] < pivot) i++;
+      while(arr[j] > pivot) j--;
+      if(i <= j)
+      {
+         long tmp = arr[i];
+         arr[i] = arr[j];
+         arr[j] = tmp;
+         i++;
+         j--;
+      }
+   }
+   if(left < j)  SortLongs(arr, left, j);
+   if(i < right) SortLongs(arr, i, right);
 }
 
 //+------------------------------------------------------------------+
@@ -444,7 +891,7 @@ string BuildSingleDealJson(const ulong dealTicket, const OrderSlTp &orderCache[]
    json += "\"deal\":\""        + StringFormat("%I64u", dealTicket) + "\",";
    json += "\"ticket\":\""      + StringFormat("%I64u", dealTicket) + "\",";
    json += "\"order\":\""       + StringFormat("%I64u", orderTicket) + "\",";
-   json += "\"positionId\":\""  + IntegerToString(posId) + "\",";
+   json += "\"positionId\":\""  + FormatPositionId(posId) + "\",";
    json += "\"symbol\":\""      + JsonEscape(symbol) + "\",";
    json += "\"type\":\""        + DealTypeToString(dtype) + "\",";
    json += "\"direction\":\""   + DealEntryToString(entry) + "\",";
@@ -466,8 +913,13 @@ string BuildSingleDealJson(const ulong dealTicket, const OrderSlTp &orderCache[]
 //+------------------------------------------------------------------+
 //| Send JSON payload via native WebRequest()                        |
 //+------------------------------------------------------------------+
-bool SendPayload(const string jsonPayload, const int dealsInBatch, const bool isFinalBatch)
+bool SendPayload(const string jsonPayload, const int dealsInBatch, const bool isFinalBatch,
+                 int &outImported, int &outUpdated, int &outSkipped)
 {
+   outImported = 0;
+   outUpdated  = 0;
+   outSkipped  = 0;
+
    uchar postData[];
    int encodedLen = StringToCharArray(jsonPayload, postData, 0, WHOLE_ARRAY, CP_UTF8);
    if(encodedLen <= 0)
@@ -478,14 +930,21 @@ bool SendPayload(const string jsonPayload, const int dealsInBatch, const bool is
    }
    // Strip trailing null byte added by StringToCharArray(..., WHOLE_ARRAY)
    if(postData[encodedLen - 1] == 0)
-      ArrayResize(postData, encodedLen - 1);
+   {
+      if(ArrayResize(postData, encodedLen - 1) < 0)
+      {
+         g_lastErrorText = "Failed to trim JSON payload buffer";
+         Print("[TradeZellaBridge] ERROR: ", g_lastErrorText);
+         return false;
+      }
+   }
 
-   string headers = "Content-Type: application/json\r\nX-MT5-Key: " + InpApiKey + "\r\n";
+   string headers = "Content-Type: application/json\r\nX-MT5-Key: " + g_apiKey + "\r\n";
    uchar  resultData[];
    string resultHeaders = "";
 
    ResetLastError();
-   int httpCode = WebRequest("POST", InpServerUrl, headers, 10000, postData, resultData, resultHeaders);
+   int httpCode = WebRequest("POST", g_serverUrl, headers, 10000, postData, resultData, resultHeaders);
    g_lastHttpCode = httpCode;
 
    if(httpCode == -1)
@@ -494,26 +953,26 @@ bool SendPayload(const string jsonPayload, const int dealsInBatch, const bool is
       g_consecutiveErrs++;
       if(err == 4014)
       {
-         string origin = ExtractOrigin(InpServerUrl);
+         string origin = ExtractOrigin(g_serverUrl);
          g_lastErrorText = "Error 4014: URL not whitelisted in MT5";
-         Print("[TradeZellaBridge] ERROR 4014: WebRequest is not allowed for ", InpServerUrl);
+         Print("[TradeZellaBridge] ERROR 4014: WebRequest is not allowed for ", g_serverUrl);
          Print("[TradeZellaBridge] FIX: Open MT5 -> Tools -> Options -> Expert Advisors");
          Print("[TradeZellaBridge]      Check 'Allow WebRequest for listed URL' and add: ", origin);
       }
       else if(err == 5200 || err == 5201 || err == 5203)
       {
          g_lastErrorText = "Network/HTTP error " + IntegerToString(err) + " connecting to server";
-         Print("[TradeZellaBridge] ERROR ", err, ": Cannot reach ", InpServerUrl, ". Check server is running.");
+         Print("[TradeZellaBridge] ERROR ", err, ": Cannot reach ", g_serverUrl, ". Check server is running.");
       }
       else if(err == 4006)
       {
          g_lastErrorText = "Error 4006: Invalid WebRequest URL or headers";
-         Print("[TradeZellaBridge] ERROR 4006: Check InpServerUrl format: ", InpServerUrl);
+         Print("[TradeZellaBridge] ERROR 4006: Check InpServerUrl format: ", g_serverUrl);
       }
       else
       {
          g_lastErrorText = "WebRequest failed (err=" + IntegerToString(err) + ")";
-         Print("[TradeZellaBridge] ERROR: WebRequest failed with code ", err, " URL=", InpServerUrl);
+         Print("[TradeZellaBridge] ERROR: WebRequest failed with code ", err, " URL=", g_serverUrl);
       }
       g_status = "Error (" + IntegerToString(err) + ")";
       UpdateDashboard();
@@ -526,20 +985,22 @@ bool SendPayload(const string jsonPayload, const int dealsInBatch, const bool is
 
    if(httpCode >= 200 && httpCode < 300)
    {
-      g_consecutiveErrs = 0;
+      outImported       = ParseJsonIntField(responseText, "imported", 0);
+      outUpdated        = ParseJsonIntField(responseText, "updated", 0);
+      outSkipped        = ParseJsonIntField(responseText, "skipped", 0);
       g_lastErrorText   = "";
       g_lastSyncTime    = TimeLocal();
       g_lastSyncTick    = GetTickCount64();
-      g_lastImported    = ParseJsonIntField(responseText, "imported", 0);
-      g_lastUpdated     = ParseJsonIntField(responseText, "updated", 0);
-      g_lastSkipped     = ParseJsonIntField(responseText, "skipped", 0);
+      g_lastImported    = outImported;
+      g_lastUpdated     = outUpdated;
+      g_lastSkipped     = outSkipped;
       g_status          = "Connected (HTTP " + IntegerToString(httpCode) + ")";
 
-      if(InpDebugLog || (dealsInBatch > 0 && isFinalBatch) || g_lastImported > 0 || g_lastUpdated > 0)
+      if(InpDebugLog || (dealsInBatch > 0 && isFinalBatch) || outImported > 0 || outUpdated > 0)
       {
          Print("[TradeZellaBridge] Sync OK (HTTP ", httpCode, ") batchDeals=", dealsInBatch,
-               " imported=", g_lastImported, " updated=", g_lastUpdated,
-               " skipped=", g_lastSkipped, " openPos=", g_lastOpenCount,
+               " imported=", outImported, " updated=", outUpdated,
+               " skipped=", outSkipped, " openPos=", g_lastOpenCount,
                " final=", (isFinalBatch ? "true" : "false"));
       }
       UpdateDashboard();
@@ -559,7 +1020,7 @@ bool SendPayload(const string jsonPayload, const int dealsInBatch, const bool is
    }
 
    string snippet = StringLen(responseText) > 240 ? StringSubstr(responseText, 0, 240) + "..." : responseText;
-   Print("[TradeZellaBridge] ERROR: HTTP ", httpCode, " from ", InpServerUrl, " | Response: ", snippet);
+   Print("[TradeZellaBridge] ERROR: HTTP ", httpCode, " from ", g_serverUrl, " | Response: ", snippet);
    UpdateDashboard();
    return false;
 }
@@ -572,10 +1033,28 @@ bool SyncHistory(const int lookbackDays, const bool includeHistoryDeals, const s
    if(g_isSyncing)
       return false;
 
-   if(StringLen(InpApiKey) == 0)
+   RefreshConfigStrings();
+   if(StringLen(g_apiKey) == 0)
    {
       g_status = "Config Needed: Set InpApiKey";
       g_lastErrorText = "Open EA Inputs (F7) and paste your TradeZella MT5 Sync API Key";
+      UpdateDashboard();
+      return false;
+   }
+
+   if(StringLen(g_serverUrl) == 0)
+   {
+      g_status = "Config Needed: Set InpServerUrl";
+      g_lastErrorText = "Open EA Inputs (F7) and set InpServerUrl";
+      UpdateDashboard();
+      return false;
+   }
+
+   long login = AccountInfoInteger(ACCOUNT_LOGIN);
+   if(login <= 0 || !TerminalInfoInteger(TERMINAL_CONNECTED))
+   {
+      g_status = (login <= 0) ? "Waiting for MT5 login..." : "Terminal disconnected";
+      g_lastErrorText = (login <= 0) ? "Log in to an MT5 account to sync" : "Waiting for broker server connection";
       UpdateDashboard();
       return false;
    }
@@ -584,16 +1063,39 @@ bool SyncHistory(const int lookbackDays, const bool includeHistoryDeals, const s
    g_status    = "Syncing (" + reason + ")...";
    UpdateDashboard();
 
-   string accountJson   = BuildAccountJson();
-   int    openCount     = 0;
-   string positionsJson = BuildPositionsJson(openCount);
-   g_lastOpenCount      = openCount;
+   string accountJson = BuildAccountJson();
+   bool   allOk       = true;
+   int    batchSize   = MathMax(1, MathMin(500, InpBatchSize));
 
-   bool allOk = true;
-   int  batchSize = MathMax(1, MathMin(500, InpBatchSize));
+   long openPosIds[];
+   int openPosIdCount = CollectOpenPositionIds(openPosIds);
+   if(openPosIdCount < 0)
+   {
+      g_lastErrorText = "Failed to allocate open position list";
+      g_status = "Memory Error";
+      g_isSyncing = false;
+      UpdateDashboard();
+      return false;
+   }
+
+   PosCommFee commCache[];
+   int commCount = 0;
 
    if(!includeHistoryDeals)
    {
+      for(int i = 0; i < openPosIdCount; i++)
+      {
+         if(HistorySelectByPosition(openPosIds[i]))
+         {
+            if(!AddEntryCostsFromSelectedHistory(openPosIds[i], commCache, commCount))
+               Print("[TradeZellaBridge] WARNING: Could not cache entry costs for position ", openPosIds[i]);
+         }
+      }
+
+      int openCount = 0;
+      string positionsJson = BuildPositionsJson(openCount, commCache, commCount);
+      g_lastOpenCount = openCount;
+
       string payload = "{";
       payload += "\"source\":\"ea\",";
       payload += "\"isFinalBatch\":true,";
@@ -602,19 +1104,25 @@ bool SyncHistory(const int lookbackDays, const bool includeHistoryDeals, const s
       payload += "\"deals\":[]";
       payload += "}";
 
-      allOk = SendPayload(payload, 0, true);
+      int imp = 0, upd = 0, skp = 0;
+      allOk = SendPayload(payload, 0, true, imp, upd, skp);
+      if(allOk)
+         g_consecutiveErrs = 0;
       g_isSyncing = false;
+      UpdateDashboard();
       return allOk;
    }
 
+   datetime serverNow = GetServerNow();
    datetime fromTime = 0;
    if(lookbackDays > 0)
-      fromTime = (datetime)((long)TimeCurrent() - (long)lookbackDays * 86400);
-   // Add +1 day buffer so broker server timezone shifts never exclude latest deals
-   datetime toTime = (datetime)((long)TimeCurrent() + 86400);
+      fromTime = (datetime)((long)serverNow - (long)lookbackDays * 86400);
+   // Add +1 day buffer using TimeTradeServer() so broker timezone shifts / weekends never drop deals
+   datetime toTime = (datetime)((long)serverNow + 86400);
 
    if(!HistorySelect(fromTime, toTime))
    {
+      g_consecutiveErrs++;
       g_lastErrorText = "HistorySelect() failed (err=" + IntegerToString(GetLastError()) + ")";
       g_status = "History Error";
       Print("[TradeZellaBridge] ERROR: ", g_lastErrorText);
@@ -623,23 +1131,146 @@ bool SyncHistory(const int lookbackDays, const bool includeHistoryDeals, const s
       return false;
    }
 
-   // Build order SL/TP lookup cache BEFORE iterating deals
+   // Build order SL/TP lookup cache from initial range
    OrderSlTp orderCache[];
    int cacheCount = BuildOrderSlTpCache(orderCache);
-
-   int totalDeals = HistoryDealsTotal();
-   ulong dealTickets[];
-   ArrayResize(dealTickets, totalDeals);
-   int validDeals = 0;
-   for(int i = 0; i < totalDeals; i++)
+   if(cacheCount < 0)
    {
-      ulong ticket = HistoryDealGetTicket(i);
-      if(ticket > 0)
+      g_lastErrorText = "Order SL/TP cache allocation failed";
+      g_status = "Memory Error";
+      g_isSyncing = false;
+      UpdateDashboard();
+      return false;
+   }
+
+   DealRef dealRefs[];
+   int validDeals = 0;
+   if(!AppendDealsFromSelectedHistory(dealRefs, validDeals))
+   {
+      g_lastErrorText = "Deal buffer allocation failed";
+      g_status = "Memory Error";
+      g_isSyncing = false;
+      UpdateDashboard();
+      return false;
+   }
+
+   // Collect unique positive positionIds to expand full history (avoids orphan out deals for trades held > 7d)
+   long expandIds[];
+   int expandCount = 0;
+   if(lookbackDays > 0)
+   {
+      int maxExpand = validDeals + openPosIdCount;
+      if(maxExpand > 0)
       {
-         dealTickets[validDeals] = ticket;
-         validDeals++;
+         if(ArrayResize(expandIds, maxExpand) < 0)
+         {
+            g_lastErrorText = "Position expansion list allocation failed";
+            g_status = "Memory Error";
+            g_isSyncing = false;
+            UpdateDashboard();
+            return false;
+         }
+         for(int i = 0; i < validDeals; i++)
+         {
+            if(dealRefs[i].posId > 0)
+               expandIds[expandCount++] = dealRefs[i].posId;
+         }
+         for(int i = 0; i < openPosIdCount; i++)
+         {
+            if(openPosIds[i] > 0)
+               expandIds[expandCount++] = openPosIds[i];
+         }
       }
    }
+   else if(openPosIdCount > 0)
+   {
+      if(ArrayResize(expandIds, openPosIdCount) < 0)
+      {
+         g_lastErrorText = "Open position cost list allocation failed";
+         g_status = "Memory Error";
+         g_isSyncing = false;
+         UpdateDashboard();
+         return false;
+      }
+      for(int i = 0; i < openPosIdCount; i++)
+      {
+         if(openPosIds[i] > 0)
+            expandIds[expandCount++] = openPosIds[i];
+      }
+   }
+
+   if(expandCount > 0)
+   {
+      if(expandCount > 1)
+         SortLongs(expandIds, 0, expandCount - 1);
+
+      long prevPid = -1;
+      for(int i = 0; i < expandCount; i++)
+      {
+         long pid = expandIds[i];
+         if(pid <= 0 || pid == prevPid)
+            continue;
+         prevPid = pid;
+
+         if(HistorySelectByPosition(pid))
+         {
+            if(!AddEntryCostsFromSelectedHistory(pid, commCache, commCount))
+               Print("[TradeZellaBridge] WARNING: Could not cache entry costs for position ", pid);
+
+            if(lookbackDays > 0)
+            {
+               if(!AppendDealsFromSelectedHistory(dealRefs, validDeals))
+               {
+                  g_lastErrorText = "Deal expansion buffer allocation failed";
+                  g_status = "Memory Error";
+                  g_isSyncing = false;
+                  UpdateDashboard();
+                  return false;
+               }
+               if(!AppendOrderSlTpCache(orderCache, cacheCount))
+               {
+                  g_lastErrorText = "Order SL/TP expansion buffer allocation failed";
+                  g_status = "Memory Error";
+                  g_isSyncing = false;
+                  UpdateDashboard();
+                  return false;
+               }
+            }
+         }
+      }
+   }
+
+   if(cacheCount > 1)
+   {
+      cacheCount = DedupeOrderCache(orderCache, cacheCount);
+      if(cacheCount < 0)
+      {
+         g_lastErrorText = "Order SL/TP deduplication failed";
+         g_status = "Memory Error";
+         g_isSyncing = false;
+         UpdateDashboard();
+         return false;
+      }
+   }
+
+   if(validDeals > 1)
+   {
+      validDeals = DedupeDealRefs(dealRefs, validDeals);
+      if(validDeals < 0)
+      {
+         g_lastErrorText = "Deal deduplication failed";
+         g_status = "Memory Error";
+         g_isSyncing = false;
+         UpdateDashboard();
+         return false;
+      }
+      SortDealRefsForBatching(dealRefs, 0, validDeals - 1);
+   }
+
+   // Build open positions JSON after entry commission/fee cache is populated
+   int openCount = 0;
+   string positionsJson = BuildPositionsJson(openCount, commCache, commCount);
+   g_lastOpenCount = openCount;
 
    if(InpDebugLog)
       Print("[TradeZellaBridge] Starting ", reason, " sync: deals=", validDeals,
@@ -656,24 +1287,56 @@ bool SyncHistory(const int lookbackDays, const bool includeHistoryDeals, const s
       payload += "\"deals\":[]";
       payload += "}";
 
-      allOk = SendPayload(payload, 0, true);
+      int imp = 0, upd = 0, skp = 0;
+      allOk = SendPayload(payload, 0, true, imp, upd, skp);
+      if(allOk)
+         g_consecutiveErrs = 0;
       g_isSyncing = false;
+      UpdateDashboard();
       return allOk;
    }
 
-   int sentCount = 0;
-   for(int start = 0; start < validDeals; start += batchSize)
-   {
-      int end = MathMin(start + batchSize, validDeals);
-      bool isFinal = (end >= validDeals);
+   // Group deals by positionId before batch chunking (never split a position across HTTP requests)
+   int sentCount     = 0;
+   int totalImported = 0;
+   int totalUpdated  = 0;
+   int totalSkipped  = 0;
+   int cursor        = 0;
 
+   while(cursor < validDeals)
+   {
+      int batchStart = cursor;
+      int batchEnd   = cursor;
+
+      while(batchEnd < validDeals)
+      {
+         long curPosId = dealRefs[batchEnd].posId;
+         int groupEnd  = batchEnd + 1;
+         if(curPosId > 0)
+         {
+            while(groupEnd < validDeals && dealRefs[groupEnd].posId == curPosId)
+               groupEnd++;
+         }
+
+         int currentLen = batchEnd - batchStart;
+         int groupLen   = groupEnd - batchEnd;
+
+         if(currentLen > 0 && (currentLen + groupLen) > batchSize)
+            break;
+
+         batchEnd = groupEnd;
+         if((batchEnd - batchStart) >= batchSize)
+            break;
+      }
+
+      bool isFinal = (batchEnd >= validDeals);
       string dealsJson = "[";
       bool first = true;
       int batchDeals = 0;
 
-      for(int idx = start; idx < end; idx++)
+      for(int idx = batchStart; idx < batchEnd; idx++)
       {
-         ulong dticket = dealTickets[idx];
+         ulong dticket = dealRefs[idx].ticket;
          if(!HistoryDealSelect(dticket))
             continue;
          if(!first) dealsJson += ",";
@@ -691,18 +1354,27 @@ bool SyncHistory(const int lookbackDays, const bool includeHistoryDeals, const s
       payload += "\"deals\":" + dealsJson;
       payload += "}";
 
-      if(!SendPayload(payload, batchDeals, isFinal))
+      int imp = 0, upd = 0, skp = 0;
+      if(!SendPayload(payload, batchDeals, isFinal, imp, upd, skp))
       {
          allOk = false;
          break;
       }
 
-      sentCount += batchDeals;
+      totalImported += imp;
+      totalUpdated  += upd;
+      totalSkipped  += skp;
+      sentCount     += batchDeals;
+      cursor         = batchEnd;
    }
 
    if(allOk)
    {
-      if(reason == "initial")
+      g_consecutiveErrs = 0;
+      g_lastImported    = totalImported;
+      g_lastUpdated     = totalUpdated;
+      g_lastSkipped     = totalSkipped;
+      if(reason == "initial" || reason == "initial-retry")
          g_totalDealsSent = sentCount;
       else
          g_totalDealsSent = MathMax(g_totalDealsSent, sentCount);
@@ -722,8 +1394,8 @@ void UpdateDashboard()
    string lines = "";
    lines += "=== TradeZella Pro MT5 Bridge v1.00 ===\n";
    lines += "Status         : " + g_status + "\n";
-   lines += "Server URL     : " + InpServerUrl + "\n";
-   lines += "API Key        : " + MaskApiKey(InpApiKey) + "\n";
+   lines += "Server URL     : " + g_serverUrl + "\n";
+   lines += "API Key        : " + MaskApiKey(g_apiKey) + "\n";
    lines += "Account Login  : " + StringFormat("%I64u", (ulong)AccountInfoInteger(ACCOUNT_LOGIN)) +
             " (" + TradeModeToString(AccountInfoInteger(ACCOUNT_TRADE_MODE)) + ")\n";
    lines += "Last Sync Time : " + lastSyncStr + "\n";
@@ -746,7 +1418,8 @@ void UpdateDashboard()
 //+------------------------------------------------------------------+
 int OnInit()
 {
-   if(StringLen(InpServerUrl) == 0)
+   RefreshConfigStrings();
+   if(StringLen(g_serverUrl) == 0)
    {
       Print("[TradeZellaBridge] ERROR: InpServerUrl cannot be empty.");
       return(INIT_PARAMETERS_INCORRECT);
@@ -755,11 +1428,11 @@ int OnInit()
    int intervalSec = MathMax(1, InpSyncIntervalSec);
    EventSetTimer(1); // 1s tick enables fast debounced deal sync + exact interval tracking
 
-   Print("[TradeZellaBridge] Initialized v1.00 | URL=", InpServerUrl,
+   Print("[TradeZellaBridge] Initialized v1.00 | URL=", g_serverUrl,
          " | Interval=", intervalSec, "s | Lookback=", InpLookbackDays, "d",
          " | BatchSize=", MathMax(1, MathMin(500, InpBatchSize)));
 
-   if(StringLen(InpApiKey) == 0)
+   if(StringLen(g_apiKey) == 0)
    {
       g_status = "Config Needed: Set InpApiKey";
       g_lastErrorText = "Paste your MT5 Sync API Key in EA Inputs (F7)";
@@ -790,15 +1463,16 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTimer()
 {
-   if(StringLen(InpApiKey) == 0)
+   RefreshConfigStrings();
+   if(StringLen(g_apiKey) == 0)
       return;
 
    ulong nowTick = GetTickCount64();
 
-   // Retry initial history sync if startup failed (with simple backoff)
+   // Retry initial history sync if startup failed (with capped exponential backoff)
    if(!g_initialDone)
    {
-      ulong retryWaitMs = (ulong)MathMin(60, MathMax(10, g_consecutiveErrs * 10)) * 1000;
+      ulong retryWaitMs = (g_consecutiveErrs > 0) ? GetRetryBackoffMs() : 5000;
       if(nowTick - g_lastTimerSync >= retryWaitMs)
       {
          g_lastTimerSync = nowTick;
@@ -807,18 +1481,25 @@ void OnTimer()
       return;
    }
 
-   // Flush pending real-time deal event after short 1.5s debounce
+   // Flush pending real-time deal event after debounce; retain g_pendingSync on failure with backoff
    if(g_pendingSync && (nowTick - g_lastEventTick >= 1500))
    {
-      g_pendingSync   = false;
-      g_lastTimerSync = nowTick;
-      SyncHistory(7, true, "deal-event");
+      ulong retryWaitMs = GetRetryBackoffMs();
+      if(g_consecutiveErrs == 0 || (nowTick - g_lastTimerSync >= retryWaitMs))
+      {
+         g_lastTimerSync = nowTick;
+         if(SyncHistory(7, true, "deal-event"))
+            g_pendingSync = false;
+         else
+            g_pendingSync = true;
+      }
       return;
    }
 
-   // Periodic heartbeat + live open positions sync
+   // Periodic heartbeat + live open positions sync (respects backoff after failures)
    ulong intervalMs = (ulong)MathMax(1, InpSyncIntervalSec) * 1000;
-   if(nowTick - g_lastTimerSync >= intervalMs)
+   ulong waitMs     = (g_consecutiveErrs > 0) ? MathMax(intervalMs, GetRetryBackoffMs()) : intervalMs;
+   if(nowTick - g_lastTimerSync >= waitMs)
    {
       g_lastTimerSync = nowTick;
       SyncHistory(0, false, "heartbeat");
@@ -835,7 +1516,8 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD)
       return;
 
-   if(StringLen(InpApiKey) == 0)
+   RefreshConfigStrings();
+   if(StringLen(g_apiKey) == 0)
       return;
 
    if(InpDebugLog)
@@ -845,12 +1527,22 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    ulong nowTick = GetTickCount64();
    g_lastEventTick = nowTick;
 
-   // Sync immediately if cooldown elapsed; otherwise coalesce into OnTimer() flush
-   if(!g_isSyncing && (nowTick - g_lastSyncTick >= 2000))
+   if(!g_initialDone)
    {
-      g_pendingSync   = false;
+      g_pendingSync = true;
+      return;
+   }
+
+   // Sync immediately if cooldown & error backoff elapsed; otherwise keep pending for OnTimer() flush
+   ulong retryWaitMs = GetRetryBackoffMs();
+   if(!g_isSyncing && (nowTick - g_lastSyncTick >= 2000) &&
+      (g_consecutiveErrs == 0 || (nowTick - g_lastTimerSync >= retryWaitMs)))
+   {
       g_lastTimerSync = nowTick;
-      SyncHistory(7, true, "deal-live");
+      if(SyncHistory(7, true, "deal-live"))
+         g_pendingSync = false;
+      else
+         g_pendingSync = true;
    }
    else
    {

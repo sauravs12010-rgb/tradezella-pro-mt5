@@ -112,9 +112,13 @@ export function detectMT5SymbolMeta(rawSymbol) {
   // Strip bracketed or trailing whitespace annotations
   sym = sym.replace(/\s+.*$/, '');
 
-  // Strip explicit dot/underscore/hash/plus suffixes (e.g. EURUSD.raw, XAUUSD.pro, GBPUSD_i, US30.cash, BTCUSD#)
-  sym = sym.replace(/[.#_+!-](?:raw|pro|ecn|std|micro|mini|cash|sb|zero|prime|cent|m|c|i|r|s|b|k|z)?$/i, '');
-  sym = sym.replace(/[.#_+!-]+$/, '');
+  // Strip explicit dot/underscore/hash/plus suffixes repeatedly (e.g. EURUSD.pro.m, XAUUSD.pro, GBPUSD_i, US30.cash, BTCUSD#)
+  let prevSym;
+  do {
+    prevSym = sym;
+    sym = sym.replace(/[.#_+!-](?:raw|pro|ecn|std|micro|mini|cash|sb|zero|prime|cent|m|c|i|r|s|b|k|z)?$/i, '');
+    sym = sym.replace(/[.#_+!-]+$/, '');
+  } while (sym !== prevSym);
 
   // Strip trailing lowercase broker marker on uppercase base (e.g. EURUSDm, XAUUSDc, USDJPYi, GBPUSDpro)
   if (/^[A-Z0-9]{4,10}(?:pro|raw|ecn|std|micro|mini|m|c|i|r|s|k)$/.test(sym)) {
@@ -123,8 +127,8 @@ export function detectMT5SymbolMeta(rawSymbol) {
 
   const normalized = sym.toUpperCase();
 
-  // Gold / Silver
-  if (/^(XAU|GOLD)/.test(normalized)) {
+  // Gold / Silver (anchored so stocks like GOLD/SILVER/GOLDMAN are not misclassified)
+  if (/^(?:XAU(?:[A-Z]{3})?|GOLD(?:USD|EUR|GBP|AUD|JPY|CHF|SPOT))$/.test(normalized)) {
     return {
       symbol: normalized.startsWith('GOLD') && normalized.length <= 7 ? 'XAUUSD' : normalized,
       rawSymbol: original,
@@ -136,7 +140,7 @@ export function detectMT5SymbolMeta(rawSymbol) {
       decimals: 2,
     };
   }
-  if (/^(XAG|SILVER)/.test(normalized)) {
+  if (/^(?:XAG(?:[A-Z]{3})?|SILVER(?:USD|EUR|GBP|AUD|JPY|CHF|SPOT))$/.test(normalized)) {
     return {
       symbol: normalized.startsWith('SILVER') && normalized.length <= 9 ? 'XAGUSD' : normalized,
       rawSymbol: original,
@@ -150,7 +154,7 @@ export function detectMT5SymbolMeta(rawSymbol) {
   }
 
   // Energy / Oil
-  if (/^(USOIL|UKOIL|WTI|BRENT|XTIUSD|XBRUSD|CL\b|CL[FGHJKMNQUVXZ]\d{1,2}|NGAS)/.test(normalized)) {
+  if (/^(?:USOIL|UKOIL|WTI|BRENT|XTIUSD|XBRUSD|CL|CL[FGHJKMNQUVXZ]\d{1,2}|NGAS)$/.test(normalized)) {
     return {
       symbol: normalized,
       rawSymbol: original,
@@ -163,23 +167,24 @@ export function detectMT5SymbolMeta(rawSymbol) {
     };
   }
 
-  // CME Futures / Global Index CFDs
-  if (/^MNQ/.test(normalized)) {
+  // CME Futures / Global Index CFDs (anchored so stocks like ESS/NQX are not misclassified)
+  if (/^MNQ(?:[FGHJKMNQUVXZ]\d{1,4}|[12]!)?$/.test(normalized)) {
     return { symbol: normalized, rawSymbol: original, assetClass: 'Futures', contractMultiplier: 2, pipSize: 1, tickSize: 0.25, tickValue: 0.5, decimals: 2 };
   }
-  if (/^MES/.test(normalized)) {
+  if (/^MES(?:[FGHJKMNQUVXZ]\d{1,4}|[12]!)?$/.test(normalized)) {
     return { symbol: normalized, rawSymbol: original, assetClass: 'Futures', contractMultiplier: 5, pipSize: 1, tickSize: 0.25, tickValue: 1.25, decimals: 2 };
   }
-  if (/^NQ/.test(normalized)) {
+  if (/^NQ(?:[FGHJKMNQUVXZ]\d{1,4}|[12]!)?$/.test(normalized)) {
     return { symbol: normalized, rawSymbol: original, assetClass: 'Futures', contractMultiplier: 20, pipSize: 1, tickSize: 0.25, tickValue: 5, decimals: 2 };
   }
-  if (/^ES/.test(normalized)) {
+  if (/^ES(?:[FGHJKMNQUVXZ]\d{1,4}|[12]!)?$/.test(normalized)) {
     return { symbol: normalized, rawSymbol: original, assetClass: 'Futures', contractMultiplier: 50, pipSize: 1, tickSize: 0.25, tickValue: 12.5, decimals: 2 };
   }
-  if (/^(BANKNIFTY|NIFTY)/.test(normalized)) {
-    return { symbol: normalized, rawSymbol: original, assetClass: 'Futures', contractMultiplier: normalized.startsWith('BANK') ? 15 : 25, pipSize: 1, tickSize: 0.05, tickValue: 1.25, decimals: 2 };
+  if (/^(?:BANKNIFTY|NIFTY)(?:\d{0,6}|FUT)?$/.test(normalized)) {
+    const isBankNifty = normalized.startsWith('BANK');
+    return { symbol: normalized, rawSymbol: original, assetClass: 'Futures', contractMultiplier: isBankNifty ? 15 : 25, pipSize: 1, tickSize: 0.05, tickValue: isBankNifty ? 0.75 : 1.25, decimals: 2 };
   }
-  if (/^(US30|DJ30|WS30|NAS100|USTEC|US100|NDX100|SPX500|US500|SP500|GER40|GER30|DE40|DAX40|DAX|UK100|FTSE100|JP225|JPN225|NI225|FRA40|EU50|AUS200|HK50)/.test(normalized)) {
+  if (/^(?:US30|DJ30|WS30|NAS100|USTEC|US100|NDX100|SPX500|US500|SP500|GER40|GER30|DE40|DAX40|DAX|UK100|FTSE100|JP225|JPN225|NI225|FRA40|EU50|AUS200|HK50)(?:[FGHJKMNQUVXZ]\d{1,4})?$/.test(normalized)) {
     return {
       symbol: normalized,
       rawSymbol: original,
@@ -202,14 +207,15 @@ export function detectMT5SymbolMeta(rawSymbol) {
       normalized === `${base}EUR`
     ) {
       const lowPriced = base === 'XRP' || base === 'ADA' || base === 'DOGE' || base === 'SHIB' || base === 'MATIC' || base === 'SUI';
+      const tickSize = lowPriced ? 0.0001 : base === 'BTC' ? 1 : 0.01;
       return {
         symbol: normalized,
         rawSymbol: original,
         assetClass: 'Crypto',
         contractMultiplier: 1,
         pipSize: lowPriced ? 0.001 : 1,
-        tickSize: lowPriced ? 0.0001 : base === 'BTC' ? 1 : 0.01,
-        tickValue: lowPriced ? 0.0001 : 0.01,
+        tickSize,
+        tickValue: tickSize,
         decimals: lowPriced ? 4 : 2,
       };
     }
@@ -228,7 +234,7 @@ export function detectMT5SymbolMeta(rawSymbol) {
         contractMultiplier: 100000,
         pipSize: isJpy ? 0.01 : 0.0001,
         tickSize: isJpy ? 0.001 : 0.00001,
-        tickValue: isJpy ? 6.5 : 1,
+        tickValue: isJpy ? 0.65 : 1,
         decimals: isJpy ? 3 : 5,
       };
     }
@@ -272,42 +278,80 @@ export function parseMT5Timestamp(input) {
     return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
   }
 
-  // MT5 format: YYYY.MM.DD HH:MM:SS (or / or - separators, optional seconds)
-  const ymd = s.match(/^(\d{4})[./-](\d{2})[./-](\d{2})(?:[T\s]+(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/);
-  if (ymd) {
-    const [, y, m, d, hh = '00', mm = '00', ss = '00', tz = 'Z'] = ymd;
-    const tzNorm = tz === 'Z' || tz.includes(':') ? tz : `${tz.slice(0, 3)}:${tz.slice(3)}`;
-    const iso = `${y}-${m}-${d}T${hh}:${mm}:${ss}${tzNorm}`;
+  // Validate calendar date round-trip and build ISO-8601 UTC string
+  const buildValidatedIso = (yStr, mStr, dStr, hhStr = '00', mmStr = '00', ssStr = '00', fracStr = '', tz = 'Z') => {
+    const y = Number.parseInt(yStr, 10);
+    const m = Number.parseInt(mStr, 10);
+    const d = Number.parseInt(dStr, 10);
+    const hh = Number.parseInt(hhStr, 10);
+    const mm = Number.parseInt(mmStr, 10);
+    const ss = Number.parseInt(ssStr, 10);
+    if (m < 1 || m > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59) return null;
+
+    const check = new Date(Date.UTC(y, m - 1, d, hh, mm, ss));
+    if (
+      check.getUTCFullYear() !== y ||
+      check.getUTCMonth() !== m - 1 ||
+      check.getUTCDate() !== d
+    ) {
+      return null;
+    }
+
+    const ms = fracStr ? Number.parseInt(fracStr.padEnd(3, '0').slice(0, 3), 10) : 0;
+    const tzNorm = tz === 'Z' || tz === 'z'
+      ? 'Z'
+      : tz.includes(':')
+        ? tz
+        : `${tz.slice(0, 3)}:${tz.slice(3)}`;
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const pad3 = (n) => String(n).padStart(3, '0');
+    const iso = `${String(y).padStart(4, '0')}-${pad2(m)}-${pad2(d)}T${pad2(hh)}:${pad2(mm)}:${pad2(ss)}.${pad3(ms)}${tzNorm}`;
     const dt = new Date(iso);
     return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
+  };
+
+  // MT5 format: YYYY.MM.DD HH:MM:SS (or / or - separators, 1-2 digit M/D/H, optional seconds & fractional ms)
+  const ymd = s.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?\s*(Z|z|[+-]\d{2}:?\d{2})?$/);
+  if (ymd) {
+    const [, y, m, d, hh = '00', mm = '00', ss = '00', frac = '', tz = 'Z'] = ymd;
+    return buildValidatedIso(y, m, d, hh, mm, ss, frac, tz);
   }
 
-  // European DD.MM.YYYY HH:MM:SS
-  const dmy = s.match(/^(\d{2})\.(\d{2})\.(\d{4})(?:[\sT]+(\d{2}):(\d{2})(?::(\d{2}))?)?$/);
+  // European DD.MM.YYYY HH:MM:SS (1-2 digit D/M/H, optional seconds & fractional ms)
+  const dmy = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?\s*(Z|z|[+-]\d{2}:?\d{2})?$/);
   if (dmy) {
-    const [, d, m, y, hh = '00', mm = '00', ss = '00'] = dmy;
-    const dt = new Date(`${y}-${m}-${d}T${hh}:${mm}:${ss}Z`);
-    return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
+    const [, d, m, y, hh = '00', mm = '00', ss = '00', frac = '', tz = 'Z'] = dmy;
+    return buildValidatedIso(y, m, d, hh, mm, ss, frac, tz);
   }
 
-  const fallback = new Date(s);
+  // Interpret naive timestamps (without explicit Z/offset/GMT/UTC) consistently in UTC
+  const hasExplicitTz = /(?:Z|z|[+-]\d{2}:?\d{2}|GMT|UTC)$/i.test(s);
+  const fallback = new Date(hasExplicitTz ? s : `${s} UTC`);
   return Number.isNaN(fallback.getTime()) ? null : fallback.toISOString();
 }
 
 /**
  * Parses MT5 formatted numbers including space/NBSP thousands (`"10 450.25"`, `"-1\u00A0234.50"`),
- * accounting parentheses, currency signs, and unambiguous European decimal commas.
+ * Unicode minus signs, accounting parentheses, currency signs/ISO codes, scientific notation,
+ * and unambiguous European decimal commas (with optional locale hint).
  */
-export function parseMT5Number(input) {
+export function parseMT5Number(input, locale) {
   if (typeof input === 'number') return Number.isFinite(input) ? input : 0;
   if (input === null || input === undefined) return 0;
 
   let s = String(input)
     .replace(/[\u00A0\u202F\u2009\s]/g, '')
-    .replace(/[$€£₹]/g, '')
+    .replace(/[\u2212\u2013\u2014]/g, '-')
+    .replace(/[$€£₹¥¢]/g, '')
     .trim();
 
-  if (!s || s === '-' || s === '—') return 0;
+  // Strip leading/trailing 3-letter ISO currency codes (e.g. "USD100.50", "100.50EUR", "(50.00)USD")
+  s = s
+    .replace(/^[A-Za-z]{3}(?=[+-]?[\d(])/, '')
+    .replace(/(?<=\d)[A-Za-z]{3}$/, '')
+    .replace(/(?<=\))[A-Za-z]{3}$/, '');
+
+  if (!s || s === '-' || s === '+') return 0;
 
   let negative = false;
   if (s.startsWith('(') && s.endsWith(')')) {
@@ -315,14 +359,27 @@ export function parseMT5Number(input) {
     s = s.slice(1, -1);
   }
   if (s.startsWith('-')) {
-    negative = true;
+    negative = !negative;
     s = s.slice(1);
   } else if (s.startsWith('+')) {
     s = s.slice(1);
   }
 
+  // Strip trailing ISO currency code inside accounting parens, e.g. "(100.50 USD)"
+  s = s.replace(/[A-Za-z]{3}$/, '');
+  if (!s) return 0;
+
+  // Detach optional scientific notation exponent before decimal/thousands handling
+  let expPart = '';
+  const sciMatch = s.match(/([eE][+-]?\d+)$/);
+  if (sciMatch) {
+    expPart = sciMatch[1];
+    s = s.slice(0, -expPart.length);
+  }
+
   const hasComma = s.includes(',');
   const hasDot = s.includes('.');
+  const isEuLocale = typeof locale === 'string' && /^(de|fr|es|it|nl|pt|ru|pl|sv|da|fi|no|tr|cs|hu)/i.test(locale);
 
   if (hasComma && hasDot) {
     if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
@@ -336,16 +393,18 @@ export function parseMT5Number(input) {
     const commaCount = (s.match(/,/g) || []).length;
     if (commaCount > 1) {
       s = s.replace(/,/g, '');
-    } else if (/^0,\d+$/.test(s) || /,\d{1,2}$/.test(s) || /,\d{4,5}$/.test(s)) {
+    } else if (!isEuLocale && /^[1-9]\d{0,2},\d{3}$/.test(s)) {
+      // e.g. 1,000 -> 1000
+      s = s.replace(',', '');
+    } else if (isEuLocale || /^0,\d+$/.test(s) || /,\d{1,2}$/.test(s) || /,\d{4,}$/.test(s) || /^\d{4,},\d+$/.test(s)) {
       s = s.replace(',', '.');
     } else {
-      // e.g. 1,000 -> 1000
       s = s.replace(',', '');
     }
   }
 
   // Strip stray non-numeric tail (e.g. "0.50 / 0.50" partial volume -> first number)
-  const m = s.match(/^\d*(?:\.\d+)?/);
+  const m = `${s}${expPart}`.match(/^\d*(?:\.\d+)?(?:[eE][+-]?\d+)?/);
   const val = m && m[0] ? Number.parseFloat(m[0]) : 0;
   if (!Number.isFinite(val)) return 0;
   return negative ? -val : val;
@@ -385,15 +444,23 @@ function extractCells(trHtml) {
     const inner = match[3] || '';
     const isHidden = /\bclass\s*=\s*["'][^"']*\bhidden\b[^"']*["']/i.test(attrs);
     const colspanMatch = attrs.match(/\bcolspan\s*=\s*["']?(\d+)["']?/i);
-    const colspan = colspanMatch ? Number.parseInt(colspanMatch[1], 10) : 1;
+    const rawColspan = colspanMatch ? Number.parseInt(colspanMatch[1], 10) : 1;
+    const colspan = Number.isFinite(rawColspan) ? Math.min(100, Math.max(1, rawColspan)) : 1;
     cells.push({
       tag: match[1].toLowerCase(),
       text: stripTags(inner),
       hidden: isHidden,
-      colspan: Number.isFinite(colspan) ? colspan : 1,
+      colspan,
     });
   }
   return cells;
+}
+
+function expandCells(cells) {
+  return cells.flatMap((c) => [
+    c.text,
+    ...Array(Math.max(0, (c.colspan || 1) - 1)).fill(''),
+  ]);
 }
 
 function parseAccountString(rawVal, account) {
@@ -404,7 +471,9 @@ function parseAccountString(rawVal, account) {
     if (m[2]) {
       const parts = m[2].split(',').map((p) => p.trim()).filter(Boolean);
       for (const p of parts) {
-        if (/^[A-Z]{3}$/.test(p)) account.currency = p;
+        const levMatch = p.match(/^1\s*:\s*(\d+)$/);
+        if (levMatch) account.leverage = Number.parseInt(levMatch[1], 10);
+        else if (/^[A-Z]{3}$/.test(p)) account.currency = p;
         else if (/^(demo|real|contest)$/i.test(p)) account.tradeMode = p.toLowerCase();
         else if (!/^(hedge|netting)$/i.test(p) && !account.server) account.server = p;
       }
@@ -431,7 +500,9 @@ function pickField(rowObj, aliases) {
   }
   const keys = Object.keys(rowObj);
   for (const a of aliases) {
-    const hit = keys.find((k) => k === a || k.includes(a));
+    const escaped = a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^| )${escaped}(?: |$)`);
+    const hit = keys.find((k) => re.test(k));
     if (hit && rowObj[hit] !== undefined && rowObj[hit] !== '') return rowObj[hit];
   }
   return '';
@@ -449,8 +520,8 @@ function normalizeDirection(raw) {
 
 function normalizeDealType(raw) {
   const s = String(raw || '').toLowerCase().trim();
-  if (s === 'buy' || s.startsWith('buy')) return 'buy';
-  if (s === 'sell' || s.startsWith('sell')) return 'sell';
+  if (s === 'buy' || s === 'long' || s.startsWith('buy')) return 'buy';
+  if (s === 'sell' || s === 'short' || s.startsWith('sell')) return 'sell';
   if (s.includes('balance') || s.includes('deposit') || s.includes('withdraw')) return 'balance';
   if (s.includes('credit')) return 'credit';
   if (s.includes('bonus')) return 'bonus';
@@ -533,10 +604,12 @@ export function parseMT5HTMLReport(htmlText) {
     }
 
     // Detect header rows inside any section (<th> or known MT5 header labels)
-    const headerCandidates = visibleCells.map((c) => normHeader(c.text));
+    const headerCandidates = expandCells(visibleCells).map(normHeader);
     const isThRow = visibleCells.length >= 4 && visibleCells.every((c) => c.tag === 'th' || c.text === '');
     const looksLikeDealsHeader =
-      headerCandidates.includes('deal') && headerCandidates.includes('direction') && headerCandidates.includes('volume');
+      headerCandidates.includes('deal') &&
+      (headerCandidates.includes('direction') || headerCandidates.includes('entry')) &&
+      headerCandidates.includes('volume');
     const looksLikePosHeader =
       headerCandidates.includes('position') && headerCandidates.includes('symbol') && headerCandidates.includes('volume');
     const looksLikeOrdersHeader =
@@ -580,21 +653,21 @@ export function parseMT5HTMLReport(htmlText) {
         else if (label === 'free margin') account.freeMargin = parseMT5Number(val);
         else if (label === 'initial deposit' || label === 'deposit') account.initialDeposit = parseMT5Number(val);
       }
-      // Also parse single-line summary rows like "Name: John Doe"
+      // Also parse single-line summary rows like "Name: John Doe" (exact match to avoid "Balance Drawdown Maximal")
       if (nonEmptyVisible.length >= 2) {
         const joinedLabel = normHeader(nonEmptyVisible[0].text);
         const val = nonEmptyVisible[1].text;
-        if (joinedLabel.startsWith('account') && !account.login) parseAccountString(val, account);
-        if (joinedLabel.startsWith('company') && !account.company) account.company = val;
-        if (joinedLabel.startsWith('balance') && account.balance === undefined) account.balance = parseMT5Number(val);
-        if (joinedLabel.startsWith('equity') && account.equity === undefined) account.equity = parseMT5Number(val);
+        if ((joinedLabel === 'account' || joinedLabel === 'login') && !account.login) parseAccountString(val, account);
+        if ((joinedLabel === 'company' || joinedLabel === 'broker') && !account.company) account.company = val;
+        if (joinedLabel === 'balance' && account.balance === undefined) account.balance = parseMT5Number(val);
+        if (joinedLabel === 'equity' && account.equity === undefined) account.equity = parseMT5Number(val);
       }
       continue;
     }
 
-    // Parse data rows
+    // Parse data rows (expand colspan so empty merged cells in balance/deposit rows don't shift columns)
     if (activeHeaders.length === 0) continue;
-    const values = visibleCells.map((c) => c.text);
+    const values = expandCells(visibleCells);
     if (values.length < 4) continue;
 
     // MT5 sometimes repeats closing Time / Price columns in Positions table ("Time", "Position", "Symbol", "Type", "Volume", "Price", "S / L", "T / P", "Time", "Price", "Commission", "Swap", "Profit")
@@ -642,13 +715,16 @@ export function parseMT5HTMLReport(htmlText) {
 
     if (section === 'open_positions') {
       const row = mapRowByHeaders(activeHeaders, values);
+      const timeIndices = [];
       const priceIndices = [];
       activeHeaders.forEach((h, idx) => {
+        if (h === 'time') timeIndices.push(idx);
         if (h === 'price') priceIndices.push(idx);
       });
       const posId = pickField(row, ['position', 'ticket']);
       const symbol = pickField(row, ['symbol']);
-      const openIso = parseMT5Timestamp(pickField(row, ['time', 'open time']));
+      const openTimeStr = timeIndices.length > 0 ? values[timeIndices[0]] : pickField(row, ['open time', 'time']);
+      const openIso = parseMT5Timestamp(openTimeStr);
       if (!symbol || !openIso) continue;
       positions.push({
         positionId: String(posId || `${symbol}-${openIso}`).trim(),
@@ -698,23 +774,25 @@ export function parseMT5HTMLReport(htmlText) {
       // Ignore summary total rows that don't have numeric deal ticket
       if (!/^\d+$/.test(String(dealId).trim())) continue;
 
+      const rawOrder = String(pickField(row, ['order'])).trim();
+      const rawPosId = String(pickField(row, ['position', 'position id'])).trim();
       const balanceVal = pickField(row, ['balance']);
       deals.push({
         deal: String(dealId).trim(),
         ticket: String(dealId).trim(),
-        order: String(pickField(row, ['order'])).trim() || undefined,
-        positionId: String(pickField(row, ['position', 'position id'])).trim() || undefined,
+        order: rawOrder && rawOrder !== '0' ? rawOrder : undefined,
+        positionId: rawPosId && rawPosId !== '0' ? rawPosId : undefined,
         time: timeIso,
         symbol: pickField(row, ['symbol']).trim(),
         type,
-        direction: normalizeDirection(pickField(row, ['direction'])),
+        direction: normalizeDirection(pickField(row, ['direction', 'entry'])),
         volume: parseMT5Number(pickField(row, ['volume'])),
         price: parseMT5Number(pickField(row, ['price'])),
         commission: parseMT5Number(pickField(row, ['commission'])),
         fee: parseMT5Number(pickField(row, ['fee'])),
         swap: parseMT5Number(pickField(row, ['swap'])),
         profit: parseMT5Number(pickField(row, ['profit'])),
-        balance: balanceVal !== '' ? parseMT5Number(balanceVal) : undefined,
+        balance: balanceVal !== '' && balanceVal !== null && balanceVal !== undefined ? parseMT5Number(balanceVal) : undefined,
         sl: parseMT5Number(pickField(row, ['s l', 'sl', 'stop loss'])) || undefined,
         tp: parseMT5Number(pickField(row, ['t p', 'tp', 'take profit'])) || undefined,
         comment: pickField(row, ['comment']),
@@ -811,7 +889,8 @@ export function parseMT5CSV(text) {
   const delimiter = counts[0][1] > 0 ? counts[0][0] : ',';
 
   const headers = splitDelimitedLine(firstLine, delimiter).map(normHeader);
-  const isDeals = headers.includes('deal') || headers.includes('direction');
+  const hasPosTimeHeaders = headers.includes('open time') || headers.includes('close time');
+  const isDeals = headers.includes('deal') || ((headers.includes('direction') || headers.includes('entry')) && !hasPosTimeHeaders);
   const deals = [];
   const closedPositions = [];
   const positions = [];
@@ -823,15 +902,17 @@ export function parseMT5CSV(text) {
     if (isDeals) {
       const row = mapRowByHeaders(headers, vals);
       const timeIso = parseMT5Timestamp(pickField(row, ['time', 'date']));
-      const type = normalizeDealType(pickField(row, ['type', 'action']));
+      const type = normalizeDealType(pickField(row, ['type', 'action', 'side']));
       if (!timeIso || !type) continue;
       const dealId = String(pickField(row, ['deal', 'ticket', 'id']) || i).trim();
+      const rawOrder = String(pickField(row, ['order'])).trim();
+      const rawPosId = String(pickField(row, ['position', 'position id'])).trim();
       const balStr = pickField(row, ['balance']);
       deals.push({
         deal: dealId,
         ticket: dealId,
-        order: String(pickField(row, ['order'])).trim() || undefined,
-        positionId: String(pickField(row, ['position', 'position id'])).trim() || undefined,
+        order: rawOrder && rawOrder !== '0' ? rawOrder : undefined,
+        positionId: rawPosId && rawPosId !== '0' ? rawPosId : undefined,
         time: timeIso,
         symbol: pickField(row, ['symbol', 'instrument']).trim(),
         type,
@@ -842,7 +923,7 @@ export function parseMT5CSV(text) {
         fee: parseMT5Number(pickField(row, ['fee', 'fees'])),
         swap: parseMT5Number(pickField(row, ['swap'])),
         profit: parseMT5Number(pickField(row, ['profit', 'pnl'])),
-        balance: balStr !== '' ? parseMT5Number(balStr) : undefined,
+        balance: balStr !== '' && balStr !== null && balStr !== undefined ? parseMT5Number(balStr) : undefined,
         sl: parseMT5Number(pickField(row, ['s l', 'sl', 'stop loss'])) || undefined,
         tp: parseMT5Number(pickField(row, ['t p', 'tp', 'take profit'])) || undefined,
         comment: pickField(row, ['comment']),
@@ -891,10 +972,21 @@ export function parseMT5CSV(text) {
   return { source: 'csv', account, positions, closedPositions, orders: [], deals };
 }
 
+const nySessionFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  hour: 'numeric',
+  minute: 'numeric',
+  hour12: false,
+});
+
 function getMarketSessionFromIso(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return 'NY Open';
-  const etTotalMin = (((d.getUTCHours() - 5) + 24) % 24) * 60 + d.getUTCMinutes();
+  const parts = nySessionFormatter.formatToParts(d);
+  const hourRaw = Number.parseInt(parts.find((p) => p.type === 'hour')?.value ?? '0', 10);
+  const minute = Number.parseInt(parts.find((p) => p.type === 'minute')?.value ?? '0', 10);
+  const hour = hourRaw === 24 ? 0 : hourRaw;
+  const etTotalMin = hour * 60 + minute;
   if (etTotalMin >= 18 * 60 || etTotalMin < 3 * 60) return 'Asian';
   if (etTotalMin >= 3 * 60 && etTotalMin < 9 * 60 + 30) return 'London';
   if (etTotalMin >= 9 * 60 + 30 && etTotalMin < 11 * 60 + 30) return 'NY Open';
@@ -913,10 +1005,12 @@ function normalizeDealItem(raw, idx) {
   const timeIso = parseMT5Timestamp(raw.time ?? raw.timestamp);
   if (!timeIso) return null;
   const dealId = String(raw.deal ?? raw.ticket ?? raw.id ?? `d-${idx}`).trim();
-  const orderId = raw.order ?? raw.orderId ? String(raw.order ?? raw.orderId).trim() : undefined;
-  const positionId = raw.positionId ?? raw.position ?? raw.position_id
-    ? String(raw.positionId ?? raw.position ?? raw.position_id).trim()
-    : undefined;
+  const rawOrder = raw.order ?? raw.orderId;
+  const orderStr = rawOrder !== undefined && rawOrder !== null ? String(rawOrder).trim() : '';
+  const orderId = orderStr !== '' && orderStr !== '0' ? orderStr : undefined;
+  const rawPosId = raw.positionId ?? raw.position ?? raw.position_id;
+  const posIdStr = rawPosId !== undefined && rawPosId !== null ? String(rawPosId).trim() : '';
+  const positionId = posIdStr !== '' && posIdStr !== '0' ? posIdStr : undefined;
   return {
     deal: dealId,
     ticket: dealId,
@@ -932,15 +1026,17 @@ function normalizeDealItem(raw, idx) {
     fee: parseMT5Number(raw.fee),
     swap: parseMT5Number(raw.swap),
     profit: parseMT5Number(raw.profit),
-    balance: raw.balance !== undefined && raw.balance !== '' ? parseMT5Number(raw.balance) : undefined,
-    sl: raw.sl !== undefined && raw.sl !== '' && parseMT5Number(raw.sl) > 0 ? parseMT5Number(raw.sl) : undefined,
-    tp: raw.tp !== undefined && raw.tp !== '' && parseMT5Number(raw.tp) > 0 ? parseMT5Number(raw.tp) : undefined,
+    balance: raw.balance !== undefined && raw.balance !== null && raw.balance !== '' ? parseMT5Number(raw.balance) : undefined,
+    sl: raw.sl !== undefined && raw.sl !== null && raw.sl !== '' && parseMT5Number(raw.sl) > 0 ? parseMT5Number(raw.sl) : undefined,
+    tp: raw.tp !== undefined && raw.tp !== null && raw.tp !== '' && parseMT5Number(raw.tp) > 0 ? parseMT5Number(raw.tp) : undefined,
     magic: raw.magic !== undefined ? Number(raw.magic) || 0 : undefined,
     comment: String(raw.comment || '').trim(),
   };
 }
 
-function buildTradeFromAgg(agg, accountId, accountLogin, breakevenThreshold) {
+function buildTradeFromAgg(agg, accountId, accountLogin, breakevenThreshold, tradeModeFlags = {}) {
+  const isDemo = Boolean(tradeModeFlags.isDemo);
+  const isReal = tradeModeFlags.isReal !== undefined ? Boolean(tradeModeFlags.isReal) : !isDemo;
   const meta = detectMT5SymbolMeta(agg.symbol);
   const side = agg.side === 'Short' ? 'Short' : 'Long';
   const dir = side === 'Long' ? 1 : -1;
@@ -952,7 +1048,7 @@ function buildTradeFromAgg(agg, accountId, accountLogin, breakevenThreshold) {
   const marketPrice = isOpen ? roundTo(agg.marketPrice || avgEntry, meta.decimals) : undefined;
   const refExit = isOpen ? marketPrice : avgExit;
 
-  // Commissions & fees are stored as positive costs subtracted from grossPnl
+  // Commissions & fees are stored as positive costs subtracted from grossPnl (negative for rebates)
   const commissions = round2(agg.commissions);
   const fees = round2(agg.fees);
   const swap = round2(agg.swap);
@@ -971,15 +1067,23 @@ function buildTradeFromAgg(agg, accountId, accountLogin, breakevenThreshold) {
   let initialRisk = 0;
   if (stopLoss !== undefined) {
     const slDist = Math.abs(avgEntry - stopLoss);
-    if (meta.assetClass === 'Forex' && !meta.symbol.endsWith('USD') && Math.abs(rawPriceDiff) > 0 && Math.abs(grossPnl) > 0) {
-      // Derive empirical pip value in account currency directly from broker-settled profit!
-      const impliedPerPrice = Math.abs(grossPnl / rawPriceDiff);
-      initialRisk = slDist * impliedPerPrice;
+    if (meta.assetClass === 'Forex' && !meta.symbol.endsWith('USD')) {
+      if (Math.abs(rawPriceDiff) > 0 && Math.abs(grossPnl) > 0) {
+        // Derive empirical pip value in account currency directly from broker-settled profit!
+        const impliedPerPrice = Math.abs(grossPnl / rawPriceDiff);
+        initialRisk = slDist * impliedPerPrice;
+      } else if (meta.symbol.startsWith('USD') && avgEntry > 0) {
+        // Approximate USD risk for USDxxx pairs (e.g. USDJPY, USDCHF, USDCAD) when grossPnl is 0
+        initialRisk = (slDist * qty * meta.contractMultiplier) / avgEntry;
+      } else {
+        initialRisk = slDist * qty * meta.contractMultiplier;
+      }
     } else {
       initialRisk = slDist * qty * meta.contractMultiplier;
     }
   }
-  if (!Number.isFinite(initialRisk) || initialRisk < 1) {
+  const riskFloor = stopLoss !== undefined ? 0.01 : 1;
+  if (!Number.isFinite(initialRisk) || initialRisk < riskFloor) {
     initialRisk = Math.max(25, Math.abs(netPnl) * 0.6 || avgEntry * qty * 0.01);
   }
   initialRisk = round2(initialRisk);
@@ -1001,10 +1105,16 @@ function buildTradeFromAgg(agg, accountId, accountLogin, breakevenThreshold) {
   const mfe = round2(Math.max(0, netPnl) + Math.max(0, initialRisk * 0.18));
   const maePct = round2((mae / notional) * 100);
   const mfePct = round2((mfe / notional) * 100);
+  let perPriceValue;
+  if (Math.abs(rawPriceDiff) > 0 && Math.abs(grossPnl) > 0) {
+    perPriceValue = Math.abs(grossPnl / rawPriceDiff);
+  } else if (meta.assetClass === 'Forex' && meta.symbol.startsWith('USD') && !meta.symbol.endsWith('USD') && avgEntry > 0) {
+    perPriceValue = (qty * meta.contractMultiplier) / avgEntry;
+  } else {
+    perPriceValue = Math.max(1e-6, qty * meta.contractMultiplier);
+  }
   const bestExitPrice = roundTo(
-    avgEntry + dir * (Math.abs(rawPriceDiff) > 0 && Math.abs(grossPnl) > 0
-      ? mfe / Math.abs(grossPnl / rawPriceDiff)
-      : mfe / Math.max(1e-6, qty * meta.contractMultiplier)),
+    avgEntry + dir * (mfe / Math.max(1e-6, perPriceValue)),
     meta.decimals,
   );
   const bestExitPnl = round2(Math.max(netPnl, mfe - commissions - fees + swap));
@@ -1082,8 +1192,8 @@ function buildTradeFromAgg(agg, accountId, accountLogin, breakevenThreshold) {
     mt5OrderId: agg.orderId ? String(agg.orderId) : undefined,
     mt5AccountLogin: accountLogin ? String(accountLogin) : undefined,
     mt5Magic: agg.magic,
-    isReal: true,
-    isDemo: false,
+    isReal,
+    isDemo,
   };
 }
 
@@ -1093,19 +1203,20 @@ function finalizeLeg(leg, positionId, ordersById, posSlTpByPosId) {
   const qty = Math.max(inVol, outVol, leg.quantity || 0);
   if (qty <= 0) return null;
 
+  const orderFallback = leg.orderId ? ordersById.get(leg.orderId) : undefined;
+  const posFallback = posSlTpByPosId.get(positionId);
   const avgEntry = inVol > 0
     ? leg.inExecs.reduce((s, e) => s + e.price * e.quantity, 0) / inVol
-    : leg.avgEntry || 0;
+    : leg.avgEntry || posFallback?.openPrice || 0;
   const avgExit = outVol > 0
     ? leg.outExecs.reduce((s, e) => s + e.price * e.quantity, 0) / outVol
     : leg.avgExit || avgEntry;
 
-  const orderFallback = leg.orderId ? ordersById.get(leg.orderId) : undefined;
-  const posFallback = posSlTpByPosId.get(positionId);
   const sl = leg.sl || posFallback?.sl || orderFallback?.sl;
   const tp = leg.tp || posFallback?.tp || orderFallback?.tp;
 
   const isClosed = outVol > 0 && outVol >= inVol - 1e-6;
+  const remainingQty = isClosed ? 0 : Math.max(0, roundTo(inVol - outVol, 4));
   const executions = [...leg.inExecs, ...leg.outExecs].sort(
     (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
   );
@@ -1117,6 +1228,7 @@ function finalizeLeg(leg, positionId, ordersById, posSlTpByPosId) {
     symbol: leg.symbol,
     side: leg.side,
     quantity: qty,
+    remainingQty,
     avgEntry,
     avgExit: isClosed ? avgExit : undefined,
     openTime: leg.openTime,
@@ -1130,6 +1242,8 @@ function finalizeLeg(leg, positionId, ordersById, posSlTpByPosId) {
     tp,
     magic: leg.magic,
     comment: leg.comment,
+    inExecs: leg.inExecs,
+    outExecs: leg.outExecs,
     executions,
   };
 }
@@ -1177,14 +1291,45 @@ function mergePreservedAnnotations(existing, incoming) {
 function tradeHasMaterialChange(existing, incoming) {
   if (existing.status !== incoming.status) return true;
   if (Math.abs((existing.netPnl || 0) - (incoming.netPnl || 0)) > 0.01) return true;
+  if (Math.abs((existing.grossPnl || 0) - (incoming.grossPnl || 0)) > 0.01) return true;
   if (Math.abs((existing.quantity || 0) - (incoming.quantity || 0)) > 0.0001) return true;
   if (Math.abs((existing.swap || 0) - (incoming.swap || 0)) > 0.01) return true;
   if (Math.abs((existing.commissions || 0) - (incoming.commissions || 0)) > 0.01) return true;
+  if (Math.abs((existing.fees || 0) - (incoming.fees || 0)) > 0.01) return true;
+  if (Math.abs((existing.entryPrice || 0) - (incoming.entryPrice || 0)) > 1e-6) return true;
+  if (Math.abs((existing.exitPrice || 0) - (incoming.exitPrice || 0)) > 1e-6) return true;
+  if ((existing.closeTime || '') !== (incoming.closeTime || '')) return true;
   if ((existing.stopLoss || 0) !== (incoming.stopLoss || 0)) return true;
   if ((existing.takeProfit || 0) !== (incoming.takeProfit || 0)) return true;
   if ((existing.executions?.length || 0) !== (incoming.executions?.length || 0)) return true;
   if (incoming.status === 'Open' && Math.abs((existing.marketPrice || 0) - (incoming.marketPrice || 0)) > 1e-6) return true;
   return false;
+}
+
+const DIRECTION_RANK = {
+  in: 0,
+  inout: 1,
+  out: 2,
+  out_by: 3,
+};
+
+function compareMT5Deals(a, b) {
+  const ta = new Date(a.time).getTime();
+  const tb = new Date(b.time).getTime();
+  if (ta !== tb) return ta - tb;
+
+  const ra = DIRECTION_RANK[a.direction] ?? 4;
+  const rb = DIRECTION_RANK[b.direction] ?? 4;
+  if (ra !== rb) return ra - rb;
+
+  const da = String(a.deal ?? a.ticket ?? '');
+  const db = String(b.deal ?? b.ticket ?? '');
+  if (/^\d+$/.test(da) && /^\d+$/.test(db)) {
+    const na = BigInt(da);
+    const nb = BigInt(db);
+    if (na !== nb) return na < nb ? -1 : 1;
+  }
+  return da.localeCompare(db);
 }
 
 /**
@@ -1196,6 +1341,9 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
   const breakevenThreshold = options.breakevenThreshold ?? 1;
   const account = payload?.account || {};
   const accountLogin = String(account.login || options.accountLogin || '').trim();
+  const tradeModeLower = String(account.tradeMode || '').toLowerCase().trim();
+  const isDemo = tradeModeLower === 'demo';
+  const isReal = !isDemo;
   const rawDeals = Array.isArray(payload?.deals) ? payload.deals : [];
   const rawOrders = Array.isArray(payload?.orders) ? payload.orders : [];
   const rawClosedPos = Array.isArray(payload?.closedPositions) ? payload.closedPositions : [];
@@ -1205,34 +1353,43 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
   const ordersById = new Map();
   for (const o of rawOrders) {
     const id = String(o.orderId ?? o.order ?? o.ticket ?? '').trim();
-    if (!id) continue;
+    if (!id || id === '0') continue;
     ordersById.set(id, {
       sl: parseMT5Number(o.sl) || undefined,
       tp: parseMT5Number(o.tp) || undefined,
     });
   }
 
-  // Index position SL/TP fallbacks from closedPositions and open positions
+  // Index position SL/TP (and optional openTime/openPrice) fallbacks from closedPositions and open positions
   const posSlTpByPosId = new Map();
   for (const p of [...rawClosedPos, ...rawOpenPos]) {
     const pid = String(p.positionId ?? p.ticket ?? p.position ?? '').trim();
-    if (!pid) continue;
-    if (p.sl || p.tp) {
+    if (!pid || pid === '0') continue;
+    const prev = posSlTpByPosId.get(pid) || {};
+    const slVal = parseMT5Number(p.sl) || undefined;
+    const tpVal = parseMT5Number(p.tp) || undefined;
+    const openPriceVal = parseMT5Number(p.openPrice ?? p.priceOpen) || undefined;
+    const openTimeVal = parseMT5Timestamp(p.openTime ?? p.time) || undefined;
+    if (slVal || tpVal || openPriceVal || openTimeVal) {
       posSlTpByPosId.set(pid, {
-        sl: parseMT5Number(p.sl) || undefined,
-        tp: parseMT5Number(p.tp) || undefined,
+        sl: slVal || prev.sl,
+        tp: tpVal || prev.tp,
+        openPrice: openPriceVal || prev.openPrice,
+        openTime: openTimeVal || prev.openTime,
       });
     }
   }
 
-  // Separate balance/deposit/withdrawal deals from trade deals
+  // Separate balance/deposit/withdrawal/standalone fee deals from trade deals
   const normalizedDeals = rawDeals
     .map((d, i) => normalizeDealItem(d, i))
     .filter(Boolean)
-    .sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime());
+    .sort(compareMT5Deals);
 
   let deposits = 0;
   let withdrawals = 0;
+  let standaloneCommissions = 0;
+  let standaloneFees = 0;
   const tradeDeals = [];
 
   for (const d of normalizedDeals) {
@@ -1240,6 +1397,13 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
       if (d.type === 'balance') {
         if (d.profit >= 0) deposits += d.profit;
         else withdrawals += Math.abs(d.profit);
+      } else if (d.type === 'commission') {
+        standaloneCommissions += -(d.profit || d.commission || 0);
+      } else if (d.type === 'fee' || d.type === 'charge') {
+        standaloneFees += -(d.profit || d.fee || d.commission || 0);
+      } else {
+        if (d.commission) standaloneCommissions += -d.commission;
+        if (d.fee) standaloneFees += -d.fee;
       }
       continue;
     }
@@ -1252,6 +1416,7 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
 
   const aggregates = [];
   const closedPosIds = new Set();
+  const activeReversedKeyByBasePosId = new Map();
 
   // Prefer Deals grouping when deals have real `direction` or `positionId`
   const dealsHavePosIds = tradeDeals.some((d) => Boolean(d.positionId));
@@ -1259,42 +1424,160 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
     const byPosKey = new Map();
     const openFifoBySymbol = new Map();
 
+    const pushDeal = (key, dealObj) => {
+      const list = byPosKey.get(key) || [];
+      list.push(dealObj);
+      byPosKey.set(key, list);
+    };
+
     for (const d of tradeDeals) {
-      let key = d.positionId;
-      if (!key) {
-        // FIFO fallback when older MT5 HTML reports omit Position column in Deals
-        const isExit = d.direction === 'out' || d.direction === 'out_by' || d.direction === 'inout';
-        const q = openFifoBySymbol.get(d.symbol) || [];
-        if (isExit && q.length > 0) {
-          key = q[0];
-          if (d.direction === 'out' || d.direction === 'out_by') {
-            // Will pop once volume closes
-          }
-        } else {
-          key = `${d.symbol}-${d.deal}`;
-          q.push(key);
-          openFifoBySymbol.set(d.symbol, q);
+      if (d.positionId) {
+        pushDeal(d.positionId, d);
+        continue;
+      }
+
+      // FIFO fallback when older MT5 HTML reports omit Position column in Deals
+      const dealSide = d.type === 'sell' ? 'Short' : 'Long';
+      const q = openFifoBySymbol.get(d.symbol) || [];
+
+      let effectiveDir = d.direction;
+      if (!effectiveDir) {
+        if (q.length === 0) effectiveDir = 'in';
+        else if (q[0].side === dealSide) effectiveDir = 'in';
+        else effectiveDir = 'out';
+      }
+
+      const isExit = effectiveDir === 'out' || effectiveDir === 'out_by' || effectiveDir === 'inout';
+      if (!isExit) {
+        const key = `${d.symbol}-${d.deal}`;
+        q.push({ key, remaining: roundTo(d.volume, 4), side: dealSide });
+        openFifoBySymbol.set(d.symbol, q);
+        pushDeal(key, { ...d, direction: effectiveDir });
+        continue;
+      }
+
+      if (q.length === 0) {
+        // Orphan closing deal with no open FIFO lot: do NOT push into open queue
+        pushDeal(`${d.symbol}-${d.deal}`, { ...d, direction: effectiveDir });
+        continue;
+      }
+
+      const totalDealVol = d.volume;
+      let volLeft = roundTo(totalDealVol, 4);
+      const closingSlices = [];
+
+      while (volLeft > 1e-6 && q.length > 0) {
+        // Prefer oldest lot on the opposite side; fall back to head of queue
+        let matchIdx = q.findIndex((entry) => entry.side !== dealSide);
+        if (matchIdx < 0) matchIdx = 0;
+        const head = q[matchIdx];
+        const takeVol = roundTo(Math.min(head.remaining, volLeft), 4);
+        closingSlices.push({ key: head.key, vol: takeVol });
+        head.remaining = roundTo(head.remaining - takeVol, 4);
+        volLeft = roundTo(volLeft - takeVol, 4);
+        if (head.remaining <= 1e-6) {
+          q.splice(matchIdx, 1);
         }
       }
-      const list = byPosKey.get(key) || [];
-      list.push(d);
-      byPosKey.set(key, list);
+      openFifoBySymbol.set(d.symbol, q);
+
+      const totalCloseVol = closingSlices.reduce((s, sl) => s + sl.vol, 0);
+      const hasReversalOpen = effectiveDir === 'inout' && volLeft > 1e-6;
+      const totalSlices = closingSlices.length + (hasReversalOpen ? 1 : 0);
+
+      if (totalSlices === 1 && !hasReversalOpen && closingSlices.length === 1) {
+        pushDeal(closingSlices[0].key, { ...d, direction: effectiveDir === 'inout' ? 'out' : effectiveDir });
+      } else {
+        let allocProfit = 0;
+        let allocSwap = 0;
+        let allocComm = 0;
+        let allocFee = 0;
+
+        for (let sIdx = 0; sIdx < closingSlices.length; sIdx += 1) {
+          const sl = closingSlices[sIdx];
+          const isLastClose = sIdx === closingSlices.length - 1;
+          const isLastTotal = isLastClose && !hasReversalOpen;
+          const closeRatio = totalCloseVol > 0 ? sl.vol / totalCloseVol : 1;
+          const commRatio = totalDealVol > 0 ? sl.vol / totalDealVol : closeRatio;
+
+          const sliceProfit = isLastClose ? d.profit - allocProfit : d.profit * closeRatio;
+          const sliceSwap = isLastClose ? d.swap - allocSwap : d.swap * closeRatio;
+          const sliceComm = isLastTotal ? d.commission - allocComm : d.commission * commRatio;
+          const sliceFee = isLastTotal ? d.fee - allocFee : d.fee * commRatio;
+
+          allocProfit += sliceProfit;
+          allocSwap += sliceSwap;
+          allocComm += sliceComm;
+          allocFee += sliceFee;
+
+          pushDeal(sl.key, {
+            ...d,
+            deal: sIdx === 0 ? d.deal : `${d.deal}-f${sIdx + 1}`,
+            ticket: sIdx === 0 ? d.ticket : `${d.ticket}-f${sIdx + 1}`,
+            direction: effectiveDir === 'inout' ? 'out' : effectiveDir,
+            volume: sl.vol,
+            profit: sliceProfit,
+            swap: sliceSwap,
+            commission: sliceComm,
+            fee: sliceFee,
+          });
+        }
+
+        if (hasReversalOpen) {
+          const revKey = `${d.symbol}-${d.deal}-r`;
+          q.push({ key: revKey, remaining: volLeft, side: dealSide });
+          openFifoBySymbol.set(d.symbol, q);
+          pushDeal(revKey, {
+            ...d,
+            deal: `${d.deal}-r`,
+            ticket: `${d.ticket}-r`,
+            direction: 'in',
+            volume: volLeft,
+            profit: 0,
+            swap: 0,
+            commission: d.commission - allocComm,
+            fee: d.fee - allocFee,
+          });
+        } else if (volLeft > 1e-6 && effectiveDir !== 'inout') {
+          // Excess closing volume with no remaining open lot: record as orphan out
+          pushDeal(`${d.symbol}-${d.deal}-rem`, {
+            ...d,
+            deal: `${d.deal}-rem`,
+            ticket: `${d.ticket}-rem`,
+            direction: effectiveDir,
+            volume: volLeft,
+            profit: d.profit - allocProfit,
+            swap: d.swap - allocSwap,
+            commission: d.commission - allocComm,
+            fee: d.fee - allocFee,
+          });
+        }
+      }
     }
 
     for (const [posId, posDeals] of byPosKey.entries()) {
-      posDeals.sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime());
+      posDeals.sort(compareMT5Deals);
 
       let activeLeg = null;
       let activeRemaining = 0;
       let legCounter = 0;
 
       for (const d of posDeals) {
-        const isIn = d.direction === 'in' || (!d.direction && !activeLeg);
-        const isOut = d.direction === 'out' || d.direction === 'out_by';
-        const isInOut = d.direction === 'inout';
+        const dealSide = d.type === 'sell' ? 'Short' : 'Long';
+        let effectiveDir = d.direction;
+        if (!effectiveDir) {
+          if (!activeLeg) effectiveDir = 'in';
+          else if (dealSide === activeLeg.side) effectiveDir = 'in';
+          else if (d.volume > activeRemaining + 1e-6) effectiveDir = 'inout';
+          else effectiveDir = 'out';
+        }
+        const isIn = effectiveDir === 'in';
+        const isOut = effectiveDir === 'out' || effectiveDir === 'out_by';
+        const isInOut = effectiveDir === 'inout';
         const execAction = d.type === 'sell' ? 'Sell' : 'Buy';
-        const commAbs = Math.abs(d.commission);
-        const feeAbs = Math.abs(d.fee);
+        // Preserve sign: negative MT5 commission/fee -> positive cost, positive MT5 rebate -> negative cost
+        const commCost = -d.commission;
+        const feeCost = -d.fee;
 
         if (isInOut && activeLeg && activeRemaining > 0) {
           // Split reversal deal into closing leg (activeRemaining) + opening new opposite leg
@@ -1308,10 +1591,10 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
             action: execAction,
             quantity: closeQty,
             price: d.price,
-            fee: round2((commAbs + feeAbs) * closeRatio),
+            fee: round2((commCost + feeCost) * closeRatio),
           });
-          activeLeg.commissions += commAbs * closeRatio;
-          activeLeg.fees += feeAbs * closeRatio;
+          activeLeg.commissions += commCost * closeRatio;
+          activeLeg.fees += feeCost * closeRatio;
           activeLeg.swap += d.swap;
           activeLeg.grossPnl += d.profit;
           activeLeg.hasBrokerProfit = true;
@@ -1329,19 +1612,18 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
 
           legCounter += 1;
           if (openQty > 1e-6) {
-            const newSide = d.type === 'buy' ? 'Long' : 'Short';
             const openRatio = d.volume > 0 ? openQty / d.volume : 0;
-            activeLeg = makeFreshLeg(d, newSide, openQty, `${posId}-r${legCounter}`);
+            activeLeg = makeFreshLeg(d, dealSide, openQty, `${posId}-r${legCounter}`);
             activeLeg.inExecs.push({
               id: `mt5-ex-${d.deal}-in`,
               timestamp: d.time,
               action: execAction,
               quantity: openQty,
               price: d.price,
-              fee: round2((commAbs + feeAbs) * openRatio),
+              fee: round2((commCost + feeCost) * openRatio),
             });
-            activeLeg.commissions += commAbs * openRatio;
-            activeLeg.fees += feeAbs * openRatio;
+            activeLeg.commissions += commCost * openRatio;
+            activeLeg.fees += feeCost * openRatio;
             activeRemaining = openQty;
           } else {
             activeLeg = null;
@@ -1350,11 +1632,42 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
           continue;
         }
 
+        // Orphan closing deal without a prior opening deal: preserve original trade side & close state
+        if ((isOut || isInOut) && !activeLeg) {
+          const originalSide = d.type === 'sell' ? 'Long' : 'Short';
+          const legKey = legCounter === 0 ? posId : `${posId}-r${legCounter}`;
+          const posFallback = posSlTpByPosId.get(posId);
+          const orphanLeg = makeFreshLeg(d, originalSide, d.volume, legKey);
+          orphanLeg.avgEntry = posFallback?.openPrice || d.price;
+          orphanLeg.openTime = posFallback?.openTime || d.time;
+          orphanLeg.closeTime = d.time;
+          orphanLeg.outExecs.push({
+            id: `mt5-ex-${d.deal}`,
+            timestamp: d.time,
+            action: execAction,
+            quantity: d.volume,
+            price: d.price,
+            fee: round2(commCost + feeCost),
+          });
+          orphanLeg.commissions += commCost;
+          orphanLeg.fees += feeCost;
+          orphanLeg.swap += d.swap;
+          orphanLeg.grossPnl += d.profit;
+          orphanLeg.hasBrokerProfit = true;
+          const fin = finalizeLeg(orphanLeg, legKey, ordersById, posSlTpByPosId);
+          if (fin) {
+            aggregates.push(fin);
+            closedPosIds.add(fin.positionId);
+            closedPosIds.add(posId);
+          }
+          legCounter += 1;
+          continue;
+        }
+
         if (isIn || !activeLeg) {
           if (!activeLeg) {
-            const side = d.type === 'sell' ? 'Short' : 'Long';
             const legKey = legCounter === 0 ? posId : `${posId}-r${legCounter}`;
-            activeLeg = makeFreshLeg(d, side, d.volume, legKey);
+            activeLeg = makeFreshLeg(d, dealSide, d.volume, legKey);
           }
           activeLeg.inExecs.push({
             id: `mt5-ex-${d.deal}`,
@@ -1362,10 +1675,10 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
             action: execAction,
             quantity: d.volume,
             price: d.price,
-            fee: round2(commAbs + feeAbs),
+            fee: round2(commCost + feeCost),
           });
-          activeLeg.commissions += commAbs;
-          activeLeg.fees += feeAbs;
+          activeLeg.commissions += commCost;
+          activeLeg.fees += feeCost;
           activeLeg.swap += d.swap;
           if (d.profit !== 0) {
             activeLeg.grossPnl += d.profit;
@@ -1375,17 +1688,17 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
           if (!activeLeg.tp && d.tp) activeLeg.tp = d.tp;
           if (!activeLeg.comment && d.comment) activeLeg.comment = d.comment;
           activeRemaining = roundTo(activeRemaining + d.volume, 4);
-        } else if (isOut || d.direction === '') {
+        } else if (isOut) {
           activeLeg.outExecs.push({
             id: `mt5-ex-${d.deal}`,
             timestamp: d.time,
             action: execAction,
             quantity: d.volume,
             price: d.price,
-            fee: round2(commAbs + feeAbs),
+            fee: round2(commCost + feeCost),
           });
-          activeLeg.commissions += commAbs;
-          activeLeg.fees += feeAbs;
+          activeLeg.commissions += commCost;
+          activeLeg.fees += feeCost;
           activeLeg.swap += d.swap;
           activeLeg.grossPnl += d.profit;
           activeLeg.hasBrokerProfit = true;
@@ -1411,19 +1724,46 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
       // If leg still open at end of deal stream, record it (may be enriched by rawOpenPos below)
       if (activeLeg) {
         const fin = finalizeLeg(activeLeg, activeLeg.positionId, ordersById, posSlTpByPosId);
-        if (fin) aggregates.push(fin);
+        if (fin) {
+          aggregates.push(fin);
+          if (fin.positionId !== posId) {
+            activeReversedKeyByBasePosId.set(posId, fin.positionId);
+          }
+        }
       }
     }
   } else if (rawClosedPos.length > 0) {
     // Fallback: HTML/CSV Positions export without Deals
     for (const p of rawClosedPos) {
-      const pid = String(p.positionId ?? p.ticket).trim();
+      const pid = String(p.positionId ?? p.ticket ?? '').trim();
       const side = normalizeDealType(p.type) === 'sell' ? 'Short' : 'Long';
       const qty = Math.abs(parseMT5Number(p.volume));
       const openIso = parseMT5Timestamp(p.openTime);
       const closeIso = parseMT5Timestamp(p.closeTime);
-      if (!pid || !openIso || !closeIso || qty <= 0) continue;
+      if (!pid || pid === '0' || !openIso || !closeIso || qty <= 0) continue;
       closedPosIds.add(pid);
+      const posComm = -parseMT5Number(p.commission);
+      let posFee = -parseMT5Number(p.fee);
+      if (posFee === 0 && tradeDeals.length > 0) {
+        const pNormSym = detectMT5SymbolMeta(p.symbol).symbol;
+        const pType = side === 'Short' ? 'sell' : 'buy';
+        const openMs = new Date(openIso).getTime();
+        const closeMs = new Date(closeIso).getTime();
+        for (const d of tradeDeals) {
+          if (!d.fee) continue;
+          if (detectMT5SymbolMeta(d.symbol).symbol !== pNormSym) continue;
+          const dMs = new Date(d.time).getTime();
+          const matchesOpen = dMs === openMs && d.type === pType && (d.direction === 'in' || d.direction === 'inout' || !d.direction);
+          const matchesClose = dMs === closeMs && d.type !== pType && (d.direction === 'out' || d.direction === 'out_by' || d.direction === 'inout' || !d.direction);
+          if (matchesOpen || matchesClose) {
+            const ratio = d.direction === 'inout' && d.volume > 0 ? Math.min(1, qty / d.volume) : 1;
+            posFee += -d.fee * ratio;
+          }
+        }
+      }
+      const totalPosCost = round2(posComm + posFee);
+      const halfCostIn = round2(totalPosCost / 2);
+      const halfCostOut = round2(totalPosCost - halfCostIn);
       aggregates.push({
         positionId: pid,
         ticket: String(p.ticket || pid),
@@ -1434,8 +1774,8 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
         avgExit: parseMT5Number(p.closePrice),
         openTime: openIso,
         closeTime: closeIso,
-        commissions: Math.abs(parseMT5Number(p.commission)),
-        fees: Math.abs(parseMT5Number(p.fee)),
+        commissions: posComm,
+        fees: posFee,
         swap: parseMT5Number(p.swap),
         grossPnl: parseMT5Number(p.profit),
         hasBrokerProfit: true,
@@ -1443,69 +1783,122 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
         tp: parseMT5Number(p.tp) || undefined,
         comment: String(p.comment || '').trim(),
         executions: [
-          { id: `mt5-pos-${pid}-in`, timestamp: openIso, action: side === 'Long' ? 'Buy' : 'Sell', quantity: qty, price: parseMT5Number(p.openPrice), fee: round2(Math.abs(parseMT5Number(p.commission)) / 2) },
-          { id: `mt5-pos-${pid}-out`, timestamp: closeIso, action: side === 'Long' ? 'Sell' : 'Buy', quantity: qty, price: parseMT5Number(p.closePrice), fee: round2(Math.abs(parseMT5Number(p.commission)) / 2) },
+          { id: `mt5-pos-${pid}-in`, timestamp: openIso, action: side === 'Long' ? 'Buy' : 'Sell', quantity: qty, price: parseMT5Number(p.openPrice), fee: halfCostIn },
+          { id: `mt5-pos-${pid}-out`, timestamp: closeIso, action: side === 'Long' ? 'Sell' : 'Buy', quantity: qty, price: parseMT5Number(p.closePrice), fee: halfCostOut },
         ],
       });
     }
   }
 
-  // Merge live Open Positions (skipping any already closed in this payload)
+  // Merge live Open Positions (skipping any already closed in this payload, except active inout reversals)
   const openPosSeen = new Set();
   for (const p of rawOpenPos) {
-    const pid = String(p.positionId ?? p.ticket ?? p.position ?? '').trim();
-    if (!pid || closedPosIds.has(pid)) continue;
+    const rawPid = String(p.positionId ?? p.ticket ?? p.position ?? '').trim();
+    if (!rawPid || rawPid === '0') continue;
+    const mappedRevPid = activeReversedKeyByBasePosId.get(rawPid);
+    const pid = mappedRevPid || rawPid;
+    if (!mappedRevPid && closedPosIds.has(pid)) continue;
+
     const side = normalizeDealType(p.type) === 'sell' ? 'Short' : 'Long';
     const qty = Math.abs(parseMT5Number(p.volume));
     const openIso = parseMT5Timestamp(p.openTime ?? p.time);
     if (!p.symbol || !openIso || qty <= 0) continue;
-    openPosSeen.add(pid);
 
     const openPrice = parseMT5Number(p.openPrice ?? p.priceOpen ?? p.price);
     const marketPrice = parseMT5Number(p.marketPrice ?? p.priceCurrent ?? p.currentPrice) || openPrice;
-    const existingOpenAggIdx = aggregates.findIndex((a) => a.positionId === pid && !a.closeTime);
-    const openAgg = {
-      positionId: pid,
-      ticket: String(p.ticket || pid),
-      symbol: String(p.symbol).trim(),
-      side,
-      quantity: qty,
-      avgEntry: openPrice,
-      marketPrice,
-      openTime: openIso,
-      closeTime: undefined,
-      commissions: Math.abs(parseMT5Number(p.commission)),
-      fees: Math.abs(parseMT5Number(p.fee)),
-      swap: parseMT5Number(p.swap),
-      grossPnl: parseMT5Number(p.profit),
-      hasBrokerProfit: p.profit !== undefined && p.profit !== '',
-      sl: parseMT5Number(p.sl) || undefined,
-      tp: parseMT5Number(p.tp) || undefined,
-      magic: p.magic !== undefined ? Number(p.magic) || 0 : undefined,
-      comment: String(p.comment || '').trim(),
-      executions: [
-        { id: `mt5-open-${pid}`, timestamp: openIso, action: side === 'Long' ? 'Buy' : 'Sell', quantity: qty, price: openPrice, fee: round2(Math.abs(parseMT5Number(p.commission))) },
-      ],
-    };
+    const liveComm = -parseMT5Number(p.commission);
+    const liveFee = -parseMT5Number(p.fee);
+    const liveSwap = parseMT5Number(p.swap);
+    const hasLiveProfit = p.profit !== undefined && p.profit !== null && String(p.profit).trim() !== '';
+    const liveProfit = hasLiveProfit ? parseMT5Number(p.profit) : 0;
+    const liveSl = parseMT5Number(p.sl) || undefined;
+    const liveTp = parseMT5Number(p.tp) || undefined;
 
-    if (existingOpenAggIdx >= 0) aggregates[existingOpenAggIdx] = openAgg;
-    else aggregates.push(openAgg);
+    const normSym = detectMT5SymbolMeta(p.symbol).symbol;
+    const openMs = new Date(openIso).getTime();
+    let existingOpenAggIdx = aggregates.findIndex((a) => a.positionId === pid && !a.closeTime);
+    if (existingOpenAggIdx < 0) {
+      const pTicket = String(p.ticket || '').trim();
+      existingOpenAggIdx = aggregates.findIndex((a) => {
+        if (a.closeTime) return false;
+        if (pTicket && pTicket !== '0' && (a.ticket === pTicket || a.positionId === pTicket || a.orderId === pTicket)) {
+          return true;
+        }
+        const aNormSym = detectMT5SymbolMeta(a.symbol).symbol;
+        if (aNormSym !== normSym || a.side !== side) return false;
+        const aOpenMs = new Date(a.openTime).getTime();
+        const timeClose = Number.isFinite(aOpenMs) && Number.isFinite(openMs) && Math.abs(aOpenMs - openMs) <= 120000;
+        const qtyClose = Math.abs((a.remainingQty ?? a.quantity ?? 0) - qty) <= 1e-4
+          || Math.abs((a.quantity || 0) - qty) <= 1e-4;
+        return timeClose && qtyClose;
+      });
+    }
+
+    if (existingOpenAggIdx >= 0) {
+      const existing = aggregates[existingOpenAggIdx];
+      openPosSeen.add(existing.positionId);
+      const realizedGross = existing.hasBrokerProfit ? (existing.grossPnl || 0) : 0;
+      const mergedGross = hasLiveProfit ? realizedGross + liveProfit : existing.grossPnl;
+      const mergedSwap = (existing.swap || 0) + liveSwap;
+      aggregates[existingOpenAggIdx] = {
+        ...existing,
+        marketPrice,
+        quantity: qty,
+        remainingQty: qty,
+        avgEntry: existing.avgEntry > 0 ? existing.avgEntry : openPrice,
+        commissions: existing.commissions !== 0 ? existing.commissions : liveComm,
+        fees: existing.fees !== 0 ? existing.fees : liveFee,
+        swap: mergedSwap,
+        grossPnl: mergedGross,
+        hasBrokerProfit: existing.hasBrokerProfit || hasLiveProfit,
+        sl: liveSl ?? existing.sl,
+        tp: liveTp ?? existing.tp,
+        magic: existing.magic ?? (p.magic !== undefined ? Number(p.magic) || 0 : undefined),
+        comment: existing.comment || String(p.comment || '').trim(),
+      };
+    } else {
+      openPosSeen.add(pid);
+      aggregates.push({
+        positionId: pid,
+        ticket: String(p.ticket || pid),
+        symbol: String(p.symbol).trim(),
+        side,
+        quantity: qty,
+        remainingQty: qty,
+        avgEntry: openPrice,
+        marketPrice,
+        openTime: openIso,
+        closeTime: undefined,
+        commissions: liveComm,
+        fees: liveFee,
+        swap: liveSwap,
+        grossPnl: liveProfit,
+        hasBrokerProfit: hasLiveProfit,
+        sl: liveSl,
+        tp: liveTp,
+        magic: p.magic !== undefined ? Number(p.magic) || 0 : undefined,
+        comment: String(p.comment || '').trim(),
+        executions: [
+          { id: `mt5-open-${pid}`, timestamp: openIso, action: side === 'Long' ? 'Buy' : 'Sell', quantity: qty, price: openPrice, fee: round2(liveComm + liveFee) },
+        ],
+      });
+    }
   }
 
   // Convert aggregates -> Trade[]
   const candidateTrades = aggregates.map((agg) =>
-    buildTradeFromAgg(agg, accountId, accountLogin, breakevenThreshold),
+    buildTradeFromAgg(agg, accountId, accountLogin, breakevenThreshold, { isReal, isDemo }),
   );
 
-  // Deduplicate idempotently against existingTrades
+  // Deduplicate idempotently against existingTrades and within the same batch
   const existingByPosId = new Map();
   const existingByTicket = new Map();
   for (const et of existingTrades) {
-    if (et.accountId && et.accountId !== accountId && accountLogin && et.mt5AccountLogin && et.mt5AccountLogin !== accountLogin) {
+    if (et.accountId && et.accountId !== accountId) {
       continue;
     }
-    if (et.mt5PositionId) existingByPosId.set(`${et.accountId}:${et.mt5PositionId}`, et);
-    if (et.mt5Ticket) existingByTicket.set(`${et.accountId}:${et.mt5Ticket}`, et);
+    if (et.mt5PositionId) existingByPosId.set(`${accountId}:${et.mt5PositionId}`, et);
+    if (et.mt5Ticket) existingByTicket.set(`${accountId}:${et.mt5Ticket}`, et);
   }
 
   const newTrades = [];
@@ -1513,17 +1906,24 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
   let skippedCount = 0;
 
   for (const ct of candidateTrades) {
+    const posKey = ct.mt5PositionId ? `${accountId}:${ct.mt5PositionId}` : '';
+    const ticketKey = ct.mt5Ticket ? `${accountId}:${ct.mt5Ticket}` : '';
     const existing =
-      (ct.mt5PositionId && existingByPosId.get(`${accountId}:${ct.mt5PositionId}`)) ||
-      (ct.mt5Ticket && existingByTicket.get(`${accountId}:${ct.mt5Ticket}`));
+      (posKey && existingByPosId.get(posKey)) ||
+      (ticketKey && existingByTicket.get(ticketKey));
 
     if (!existing) {
       newTrades.push(ct);
+      if (posKey) existingByPosId.set(posKey, ct);
+      if (ticketKey) existingByTicket.set(ticketKey, ct);
       continue;
     }
 
     if (tradeHasMaterialChange(existing, ct)) {
-      updatedTrades.push(mergePreservedAnnotations(existing, ct));
+      const merged = mergePreservedAnnotations(existing, ct);
+      updatedTrades.push(merged);
+      if (posKey) existingByPosId.set(posKey, merged);
+      if (ticketKey) existingByTicket.set(ticketKey, merged);
     } else {
       skippedCount += 1;
     }
@@ -1533,25 +1933,34 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
   const openPositionsCount = Math.max(openPosSeen.size, candidateTrades.filter((t) => t.status === 'Open').length);
   const grossPnl = round2(closedCandidates.reduce((s, t) => s + t.grossPnl, 0));
   const netPnl = round2(closedCandidates.reduce((s, t) => s + t.netPnl, 0));
-  const commissions = round2(closedCandidates.reduce((s, t) => s + t.commissions, 0));
-  const fees = round2(closedCandidates.reduce((s, t) => s + t.fees, 0));
+  const commissions = round2(closedCandidates.reduce((s, t) => s + t.commissions, 0) + standaloneCommissions);
+  const fees = round2(closedCandidates.reduce((s, t) => s + t.fees, 0) + standaloneFees);
   const swap = round2(closedCandidates.reduce((s, t) => s + t.swap, 0));
   const symbols = [...new Set(candidateTrades.map((t) => t.symbol))].sort();
 
   const lastBalanceDeal = [...normalizedDeals].reverse().find((d) => d.balance !== undefined);
-  const resolvedBalance =
-    account.balance !== undefined && Number.isFinite(Number(account.balance))
-      ? round2(Number(account.balance))
-      : lastBalanceDeal
-        ? round2(lastBalanceDeal.balance)
-        : undefined;
+  const hasAccountBalance =
+    account.balance !== undefined && account.balance !== null && String(account.balance).trim() !== '';
+  const resolvedBalance = hasAccountBalance
+    ? round2(parseMT5Number(account.balance))
+    : lastBalanceDeal
+      ? round2(lastBalanceDeal.balance)
+      : undefined;
 
-  const netDeposits = round2(deposits - withdrawals);
+  const hasAccountEquity =
+    account.equity !== undefined && account.equity !== null && String(account.equity).trim() !== '';
+  const resolvedEquity = hasAccountEquity ? round2(parseMT5Number(account.equity)) : undefined;
+
+  const hasInitialDeposit =
+    account.initialDeposit !== undefined &&
+    account.initialDeposit !== null &&
+    String(account.initialDeposit).trim() !== '';
+  const parsedInitialDeposit = hasInitialDeposit ? parseMT5Number(account.initialDeposit) : 0;
   const initialBalance =
-    account.initialDeposit !== undefined && Number.isFinite(Number(account.initialDeposit)) && Number(account.initialDeposit) > 0
-      ? round2(Number(account.initialDeposit))
-      : netDeposits > 0
-        ? netDeposits
+    parsedInitialDeposit > 0
+      ? round2(parsedInitialDeposit)
+      : deposits > 0
+        ? deposits
         : resolvedBalance !== undefined
           ? round2(Math.max(0, resolvedBalance - netPnl))
           : 0;
@@ -1560,15 +1969,15 @@ export function groupMT5DealsToTrades(payload, existingTrades = [], accountId = 
     ...(account.company ? { broker: String(account.company) } : {}),
     ...(account.currency ? { currency: String(account.currency).toUpperCase().slice(0, 3) } : {}),
     ...(resolvedBalance !== undefined ? { balance: resolvedBalance } : {}),
-    ...(account.equity !== undefined && Number.isFinite(Number(account.equity)) ? { equity: round2(Number(account.equity)) } : {}),
+    ...(resolvedEquity !== undefined ? { equity: resolvedEquity } : {}),
     ...(initialBalance > 0 ? { initialBalance } : {}),
     ...(accountLogin ? { accountNumber: accountLogin, mt5Login: accountLogin } : {}),
     ...(account.server ? { mt5Server: String(account.server) } : {}),
     ...(account.leverage ? { leverage: Number(account.leverage) } : {}),
     ...(account.tradeMode ? { tradeMode: String(account.tradeMode) } : {}),
     lastSyncedAt: new Date().toISOString(),
-    isReal: true,
-    isDemo: false,
+    isReal,
+    isDemo,
   };
 
   return {

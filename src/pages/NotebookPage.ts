@@ -44,19 +44,25 @@ let lastConsumedNotebookId: string | null = null;
 function renderSafeMarkdown(raw: string): string {
   if (!raw) return '<p class="text-muted">Nothing to preview yet.</p>';
 
+  const normalized = raw.replace(/\r\n?/g, '\n');
+
+  // Generate a collision-free sentinel for fenced code blocks
+  let blockSentinel = '\u0000TZB';
+  while (normalized.includes(blockSentinel)) blockSentinel += 'X';
+
   // Pull out fenced code blocks before inline formatting
   const codeBlocks: string[] = [];
-  const withPlaceholders = raw.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_m, lang: string, body: string) => {
+  const withPlaceholders = normalized.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_m, lang: string, body: string) => {
     const idx = codeBlocks.length;
     const langTag = lang ? `<div class="text-2xs text-muted uppercase" style="margin-bottom:4px">${escapeHtml(lang)}</div>` : '';
     codeBlocks.push(
       `<pre style="background:var(--bg-subtle);border:1px solid var(--border);border-radius:var(--radius-md);padding:10px 12px;overflow-x:auto;font-size:12px;line-height:1.5">${langTag}<code>${escapeHtml(body.replace(/\n$/, ''))}</code></pre>`,
     );
-    return `@@TZCODE_${idx}@@`;
+    return `${blockSentinel}${idx}${blockSentinel}`;
   });
 
   const escaped = escapeHtml(withPlaceholders);
-  const lines = escaped.replace(/\r\n/g, '\n').split('\n');
+  const lines = escaped.split('\n');
   const html: string[] = [];
   let inUl = false;
   let inOl = false;
@@ -72,14 +78,53 @@ function renderSafeMarkdown(raw: string): string {
     }
   };
 
-  const inline = (line: string): string =>
-    line
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
+  const applyEmphasis = (text: string): string =>
+    text
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
       .replace(/__([^_]+)__/g, '<strong>$1</strong>')
       .replace(/~~([^~]+)~~/g, '<s>$1</s>')
-      .replace(/\*([^*]+)\*/g, '<em>$1</em>')
-      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+      .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+
+  const inline = (line: string): string => {
+    let codeSentinel = '\u0000TZC';
+    while (line.includes(codeSentinel)) codeSentinel += 'X';
+    let linkSentinel = '\u0000TZL';
+    while (line.includes(linkSentinel)) linkSentinel += 'X';
+
+    const codeTokens: string[] = [];
+    const linkTokens: string[] = [];
+
+    // Extract inline code spans first so backticks protect links and emphasis markers
+    let work = line.replace(/`([^`]+)`/g, (_m, code: string) => {
+      const idx = codeTokens.length;
+      codeTokens.push(`<code>${code}</code>`);
+      return `${codeSentinel}${idx}${codeSentinel}`;
+    });
+
+    // Extract Markdown links before bold/italic/strike so URLs with __, *, or ~~ aren't corrupted
+    work = work.replace(
+      /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+      (_m, label: string, url: string) => {
+        const idx = linkTokens.length;
+        linkTokens.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${applyEmphasis(label)}</a>`);
+        return `${linkSentinel}${idx}${linkSentinel}`;
+      },
+    );
+
+    work = applyEmphasis(work);
+
+    work = work.replace(
+      new RegExp(`${linkSentinel}(\\d+)${linkSentinel}`, 'g'),
+      (_m, idx: string) => linkTokens[Number(idx)] ?? '',
+    );
+    work = work.replace(
+      new RegExp(`${codeSentinel}(\\d+)${codeSentinel}`, 'g'),
+      (_m, idx: string) => codeTokens[Number(idx)] ?? '',
+    );
+    return work;
+  };
+
+  const blockTokenRegex = new RegExp(`^${blockSentinel}(\\d+)${blockSentinel}$`);
 
   for (const rawLine of lines) {
     const line = rawLine.trimEnd();
@@ -88,7 +133,7 @@ function renderSafeMarkdown(raw: string): string {
       continue;
     }
 
-    const codeToken = line.trim().match(/^@@TZCODE_(\d+)@@$/);
+    const codeToken = line.trim().match(blockTokenRegex);
     if (codeToken) {
       closeLists();
       html.push(codeBlocks[Number(codeToken[1])] ?? '');
@@ -198,10 +243,17 @@ function mapTemplateToFolder(template: NotebookTemplate, folders: NotebookFolder
   return target?.id ?? folders[0]?.id ?? 'fld-daily';
 }
 
+function noteMatchesFolder(note: NotebookNote, folder: FolderFilter): boolean {
+  if (folder === 'all') return true;
+  if (folder === 'pinned') return note.pinned;
+  return note.folderId === folder;
+}
+
 export function renderNotebookPage(container: HTMLElement): () => void {
   let disposed = false;
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let flushPendingFn: (() => void) | null = null;
+  let cancelSearchDebounce: (() => void) | null = null;
 
   const cancelPending = () => {
     if (pendingTimer !== null) {
@@ -228,10 +280,7 @@ export function renderNotebookPage(container: HTMLElement): () => void {
     const q = noteSearch.trim().toLowerCase();
 
     const filtered = notes.filter((n) => {
-      if (activeFolder === 'pinned' && !n.pinned) return false;
-      if (activeFolder !== 'all' && activeFolder !== 'pinned' && n.folderId !== activeFolder) {
-        return false;
-      }
+      if (!noteMatchesFolder(n, activeFolder)) return false;
       if (q) {
         const hay = `${n.title} ${n.content} ${n.tags.join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -248,6 +297,9 @@ export function renderNotebookPage(container: HTMLElement): () => void {
   };
 
   const createNote = (template?: NotebookTemplate) => {
+    flushPending();
+    if (disposed) return;
+
     const state = getState();
     const nowIso = new Date().toISOString();
     const folderId = template
@@ -270,12 +322,15 @@ export function renderNotebookPage(container: HTMLElement): () => void {
       pinned: false,
     };
 
+    if (!noteMatchesFolder(newNote, activeFolder)) {
+      activeFolder = 'all';
+    }
+    lastConsumedNotebookId = newId;
     updateState((s) => {
       s.notebookNotes.unshift(newNote);
     });
     updateUI({ activeNotebookId: newId });
     toast(template ? `Created note from "${template.name}"` : 'Created new note', 'success');
-    render();
   };
 
   const openNewFolderModal = () => {
@@ -500,7 +555,11 @@ export function renderNotebookPage(container: HTMLElement): () => void {
   };
 
   const render = () => {
+    if (disposed) return;
     flushPending();
+    if (disposed) return;
+    cancelSearchDebounce?.();
+    cancelSearchDebounce = null;
     container.innerHTML = '';
 
     const state = getState();
@@ -513,7 +572,9 @@ export function renderNotebookPage(container: HTMLElement): () => void {
     if (ui.activeNotebookId && ui.activeNotebookId !== lastConsumedNotebookId) {
       lastConsumedNotebookId = ui.activeNotebookId;
       const targetNote = state.notebookNotes.find((n) => n.id === ui.activeNotebookId);
-      if (targetNote) activeFolder = 'all';
+      if (targetNote && !noteMatchesFolder(targetNote, activeFolder)) {
+        activeFolder = 'all';
+      }
     }
 
     const filteredNotes = getFilteredNotes();
@@ -730,9 +791,11 @@ export function renderNotebookPage(container: HTMLElement): () => void {
               dataset: { noteId: n.id },
               className: clsx('tz-notebook-note-item', isActive && 'active'),
               onClick: () => {
-                updateUI({ activeNotebookId: n.id });
+                if (activeNote?.id === n.id && ui.activeNotebookId === n.id) return;
+                flushPending();
+                if (disposed) return;
                 lastConsumedNotebookId = n.id;
-                render();
+                updateUI({ activeNotebookId: n.id });
               },
             },
             h(
@@ -782,9 +845,11 @@ export function renderNotebookPage(container: HTMLElement): () => void {
     };
 
     const onSearchDebounced = debounce(() => {
+      if (disposed) return;
       noteSearch = searchInput.value;
       drawNoteCards();
     }, 150);
+    cancelSearchDebounce = () => onSearchDebounced.cancel();
     searchInput.addEventListener('input', onSearchDebounced);
 
     drawNoteCards();
@@ -841,15 +906,18 @@ export function renderNotebookPage(container: HTMLElement): () => void {
       ...folders.map((f) => h('option', { value: f.id, selected: noteRef.folderId === f.id }, f.name)),
     ) as HTMLSelectElement;
     folderSelect.addEventListener('change', () => {
+      flushPending();
+      if (disposed) return;
+      const nextFolderId = folderSelect.value;
       updateState((s) => {
         const target = s.notebookNotes.find((n) => n.id === noteRef.id);
         if (target) {
-          target.folderId = folderSelect.value;
+          target.folderId = nextFolderId;
           target.updatedAt = new Date().toISOString();
         }
       });
-      drawNoteCards();
       toast('Moved note', 'info');
+      render();
     });
 
     const contentArea = h('textarea', {
@@ -1008,13 +1076,16 @@ export function renderNotebookPage(container: HTMLElement): () => void {
                       type: 'button',
                       className: 'tz-btn tz-btn-danger',
                       onClick: () => {
+                        cancelPending();
+                        const hadActiveId = getUI().activeNotebookId !== null;
                         updateState((s) => {
                           s.notebookNotes = s.notebookNotes.filter((n) => n.id !== noteRef.id);
                         });
+                        lastConsumedNotebookId = null;
                         updateUI({ activeNotebookId: null });
                         mh.close();
                         toast('Note deleted', 'success');
-                        render();
+                        if (!hadActiveId) render();
                       },
                     },
                     icon('trash-2', 14),
@@ -1037,12 +1108,15 @@ export function renderNotebookPage(container: HTMLElement): () => void {
       placeholder: '+ Tag (Enter)',
       style: { width: '115px', height: '24px', fontSize: '11px', padding: '0 8px' },
     }) as HTMLInputElement;
+    tagsRow.appendChild(tagInput);
 
     const drawTags = () => {
-      tagsRow.innerHTML = '';
+      while (tagsRow.firstChild && tagsRow.firstChild !== tagInput) {
+        tagsRow.removeChild(tagsRow.firstChild);
+      }
       const latest = getState().notebookNotes.find((n) => n.id === noteRef.id) ?? noteRef;
       for (const tg of latest.tags) {
-        tagsRow.appendChild(
+        tagsRow.insertBefore(
           h(
             'span',
             { className: 'tz-badge tz-badge-neutral tz-chip-removable', style: { padding: '2px 7px' } },
@@ -1062,9 +1136,9 @@ export function renderNotebookPage(container: HTMLElement): () => void {
               '×',
             ),
           ),
+          tagInput,
         );
       }
-      tagsRow.appendChild(tagInput);
     };
     tagInput.addEventListener('keydown', (e: KeyboardEvent) => {
       if (e.key === 'Enter') {
@@ -1279,6 +1353,8 @@ export function renderNotebookPage(container: HTMLElement): () => void {
   render();
 
   return () => {
+    cancelSearchDebounce?.();
+    cancelSearchDebounce = null;
     flushPending();
     disposed = true;
   };

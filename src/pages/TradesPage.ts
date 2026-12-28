@@ -1,5 +1,5 @@
 import type { Trade } from '../types/trading';
-import { computeDashboardMetrics } from '../utils/analytics';
+import { computeDashboardMetrics, filterTrades } from '../utils/analytics';
 import { tradesToCSV } from '../utils/csvParser';
 import {
   formatDateTime,
@@ -17,7 +17,6 @@ import {
   formatDisplayMetric,
   getAccountById,
   getActiveAccountInitialBalance,
-  getFilteredTrades,
   getPlaybookById,
   getState,
   openImportModal,
@@ -117,17 +116,45 @@ function buildTradeSparklineData(t: Trade): number[] {
   return [start, t.mfe * 0.4, t.mae * 0.4, t.mfe * 0.2, t.mae * 0.2, end];
 }
 
+function parseTimeMs(iso: string | undefined): number {
+  if (!iso) return NaN;
+  const ts = new Date(iso).getTime();
+  return Number.isFinite(ts) ? ts : NaN;
+}
+
 function compareTrades(a: Trade, b: Trade, key: SortKey, dir: 'asc' | 'desc'): number {
   let cmp = 0;
   switch (key) {
-    case 'openTime':
-      cmp = new Date(a.openTime).getTime() - new Date(b.openTime).getTime();
+    case 'openTime': {
+      const ta = parseTimeMs(a.openTime);
+      const tb = parseTimeMs(b.openTime);
+      const aValid = Number.isFinite(ta);
+      const bValid = Number.isFinite(tb);
+      if (aValid !== bValid) return aValid ? -1 : 1;
+      cmp = aValid ? ta - tb : 0;
       break;
-    case 'closeTime':
-      cmp =
-        new Date(a.closeTime ?? a.openTime).getTime() -
-        new Date(b.closeTime ?? b.openTime).getTime();
+    }
+    case 'closeTime': {
+      const aOpen = a.status === 'Open' || !a.closeTime;
+      const bOpen = b.status === 'Open' || !b.closeTime;
+      if (aOpen !== bOpen) return aOpen ? 1 : -1;
+      if (aOpen && bOpen) {
+        const ta = parseTimeMs(a.openTime);
+        const tb = parseTimeMs(b.openTime);
+        const aValid = Number.isFinite(ta);
+        const bValid = Number.isFinite(tb);
+        if (aValid !== bValid) return aValid ? -1 : 1;
+        cmp = aValid ? ta - tb : 0;
+        break;
+      }
+      const ta = parseTimeMs(a.closeTime);
+      const tb = parseTimeMs(b.closeTime);
+      const aValid = Number.isFinite(ta);
+      const bValid = Number.isFinite(tb);
+      if (aValid !== bValid) return aValid ? -1 : 1;
+      cmp = aValid ? ta - tb : 0;
       break;
+    }
     case 'symbol':
       cmp = a.symbol.localeCompare(b.symbol);
       break;
@@ -157,7 +184,10 @@ function compareTrades(a: Trade, b: Trade, key: SortKey, dir: 'asc' | 'desc'): n
 }
 
 export function renderTradesPage(container: HTMLElement): () => void {
+  let disposed = false;
   let closeOutsidePopover: (() => void) | null = null;
+  let cancelPendingSearch: (() => void) | null = null;
+
   const disposePopover = () => {
     if (closeOutsidePopover) {
       closeOutsidePopover();
@@ -166,16 +196,27 @@ export function renderTradesPage(container: HTMLElement): () => void {
   };
 
   const render = () => {
+    if (disposed) return;
+    if (cancelPendingSearch) {
+      cancelPendingSearch();
+      cancelPendingSearch = null;
+    }
     disposePopover();
     container.innerHTML = '';
 
     const state = getState();
     const viewMode = state.settings.privacyMode ? 'privacy' : state.settings.defaultViewMode;
+    const kpiMode =
+      viewMode === 'ticks' || viewMode === 'pips' || viewMode === 'points' ? 'dollars' : viewMode;
     const initialBalance = getActiveAccountInitialBalance();
 
-    // Global filtered trades including open positions; pull backtest trades for Backtest tab
-    const baseLiveTrades = getFilteredTrades(true);
-    const backtestPool = state.trades.filter((t) => t.isBacktest);
+    // Apply all global filters (including Backtest tab), keeping live & backtest tabs disjoint
+    const filteredAll = filterTrades(state.trades, {
+      ...state.filters,
+      includeBacktest: true,
+    });
+    const baseLiveTrades = filteredAll.filter((t) => !t.isBacktest);
+    const backtestPool = filteredAll.filter((t) => t.isBacktest);
 
     const counts: Record<SubTabId, number> = {
       all: baseLiveTrades.length,
@@ -230,6 +271,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
               t.emotion,
               ...t.mistakes,
               ...t.tags,
+              ...Object.values(t.customTags).flat(),
             ]
               .join(' ')
               .toLowerCase();
@@ -254,14 +296,23 @@ export function renderTradesPage(container: HTMLElement): () => void {
     let viewData = computeView();
     let { sorted, totalPages, startIdx, pageRows, metrics } = viewData;
 
-    // Prune stale selected IDs
-    const allKnownIds = new Set(state.trades.map((t) => t.id));
-    for (const sid of [...selectedIds]) {
-      if (!allKnownIds.has(sid)) selectedIds.delete(sid);
-    }
+    const pruneSelectionToVisible = () => {
+      const visibleIds = new Set(sorted.map((t) => t.id));
+      for (const sid of [...selectedIds]) {
+        if (!visibleIds.has(sid)) selectedIds.delete(sid);
+      }
+      return visibleIds;
+    };
+
+    // Prune stale selected IDs so bulk actions only affect visible trades
+    pruneSelectionToVisible();
 
     const fmt = (v: number, signed = true, trade?: Trade) =>
       formatDisplayMetric(v, viewMode, { signed, trade, initialBalance });
+    const fmtKpi = (v: number, signed = true) =>
+      formatDisplayMetric(v, kpiMode, { signed, initialBalance });
+    const fmtMoney = (v: number, signed = true) =>
+      formatDisplayMetric(v, viewMode === 'privacy' ? 'privacy' : 'dollars', { signed });
 
     const page = h('div', { className: 'page-container animate-fade-in' });
 
@@ -332,15 +383,15 @@ export function renderTradesPage(container: HTMLElement): () => void {
       kpiSlot.innerHTML = '';
       if (!showKpis) return;
       const avgLossDisplay =
-        metrics.avgLoss > 0 ? fmt(-Math.abs(metrics.avgLoss), true) : fmt(0, false);
+        metrics.avgLoss > 0 ? fmtKpi(-Math.abs(metrics.avgLoss), true) : fmtKpi(0, false);
       kpiSlot.appendChild(
         h(
           'div',
           { className: 'dashboard-kpi-grid' },
-          buildMiniKpi('Net P&L', fmt(metrics.netPnl), `${metrics.totalTrades} closed · ${metrics.openTrades} open`, metrics.netPnl >= 0 ? 'var(--profit-strong)' : 'var(--loss-strong)'),
+          buildMiniKpi('Net P&L', fmtKpi(metrics.netPnl), `${metrics.totalTrades} closed · ${metrics.openTrades} open`, metrics.netPnl >= 0 ? 'var(--profit-strong)' : 'var(--loss-strong)'),
           buildMiniKpi('Trade Win %', formatPercent(metrics.winRate, 1), `${metrics.winningTrades}W · ${metrics.losingTrades}L · ${metrics.breakevenTrades}BE`, 'var(--text-primary)'),
-          buildMiniKpi('Profit Factor', formatProfitFactor(metrics.profitFactor), `GP ${fmt(metrics.grossProfit, false)} / GL ${fmt(metrics.grossLoss, false)}`, metrics.profitFactor >= 1.5 ? 'var(--profit-strong)' : 'var(--text-primary)'),
-          buildMiniKpi('Avg Win / Loss', `${metrics.avgWinLossRatio.toFixed(2)}x`, `Win ${fmt(metrics.avgWin, false)} · Loss ${avgLossDisplay}`, 'var(--brand-text)'),
+          buildMiniKpi('Profit Factor', formatProfitFactor(metrics.profitFactor), `GP ${fmtKpi(metrics.grossProfit, false)} / GL ${fmtKpi(metrics.grossLoss, false)}`, metrics.profitFactor >= 1.5 ? 'var(--profit-strong)' : 'var(--text-primary)'),
+          buildMiniKpi('Avg Win / Loss', `${metrics.avgWinLossRatio.toFixed(2)}x`, `Win ${fmtKpi(metrics.avgWin, false)} · Loss ${avgLossDisplay}`, 'var(--brand-text)'),
         ),
       );
     };
@@ -372,6 +423,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
               onClick: () => {
                 activeTab = st.id;
                 currentPage = 1;
+                selectedIds.clear();
                 render();
               },
             },
@@ -395,6 +447,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
       style: { minWidth: '220px' },
     }) as HTMLInputElement;
     const onSearch = debounce(() => {
+      if (disposed || !searchInput.isConnected) return;
       localSearch = searchInput.value;
       currentPage = 1;
       viewData = computeView();
@@ -403,11 +456,13 @@ export function renderTradesPage(container: HTMLElement): () => void {
       startIdx = viewData.startIdx;
       pageRows = viewData.pageRows;
       metrics = viewData.metrics;
+      pruneSelectionToVisible();
       subtitleEl.textContent = `${sorted.length} ${sorted.length === 1 ? 'trade' : 'trades'} in current view · Click any row to inspect executions & chart`;
       renderKpiStrip();
       renderTable();
       renderBulkBar();
     }, 150);
+    cancelPendingSearch = () => onSearch.cancel();
     searchInput.addEventListener('input', onSearch);
 
     const sortSelect = h(
@@ -418,6 +473,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
           ['openTime', 'Open Date'],
           ['closeTime', 'Close Date'],
           ['symbol', 'Symbol'],
+          ['status', 'Status'],
           ['netPnl', 'Net P&L'],
           ['roiPct', 'ROI %'],
           ['realizedR', 'Realized R'],
@@ -449,6 +505,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
     // Columns popover
     const colDropdownWrap = h('div', { className: 'tz-dropdown' });
     let colMenu: HTMLElement | null = null;
+    const colBtnLabel = h('span', null, `Columns (${visibleCols.size})`);
     const colBtn = h(
       'button',
       {
@@ -513,6 +570,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
               cb.addEventListener('change', () => {
                 if (cb.checked) visibleCols.add(c.id);
                 else visibleCols.delete(c.id);
+                colBtnLabel.textContent = `Columns (${visibleCols.size})`;
                 renderTable();
               });
               return h(
@@ -537,7 +595,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
         },
       },
       icon('columns', 14),
-      `Columns (${visibleCols.size})`,
+      colBtnLabel,
     );
     colDropdownWrap.appendChild(colBtn);
 
@@ -568,7 +626,18 @@ export function renderTradesPage(container: HTMLElement): () => void {
     const bulkSlot = h('div');
     page.appendChild(bulkSlot);
 
+    const getVisibleSelectedIds = (): Set<string> => {
+      const visibleIds = pruneSelectionToVisible();
+      const targetIds = new Set<string>();
+      for (const id of selectedIds) {
+        if (visibleIds.has(id)) targetIds.add(id);
+      }
+      return targetIds;
+    };
+
     const openAssignPlaybookModal = () => {
+      const targetIds = getVisibleSelectedIds();
+      if (targetIds.size === 0) return;
       const playbooks = getState().playbooks;
       const select = h(
         'select',
@@ -578,7 +647,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
       ) as HTMLSelectElement;
 
       const handle = mountModal({
-        title: `Assign Playbook (${selectedIds.size} trades)`,
+        title: `Assign Playbook (${targetIds.size} trades)`,
         size: 'sm',
         body: h(
           'label',
@@ -598,15 +667,15 @@ export function renderTradesPage(container: HTMLElement): () => void {
                 const pbName = pbId ? getPlaybookById(pbId)?.name : undefined;
                 updateState((s) => {
                   for (const t of s.trades) {
-                    if (selectedIds.has(t.id)) {
-                      t.playbookId = pbId;
-                      if (pbName) t.setup = pbName;
-                    }
+                    if (!targetIds.has(t.id)) continue;
+                    const prevPb = t.playbookId ? s.playbooks.find((p) => p.id === t.playbookId) : undefined;
+                    t.playbookId = pbId;
+                    if (pbName) t.setup = pbName;
+                    else if (prevPb && t.setup === prevPb.name) t.setup = undefined;
                   }
                 });
-                toast(`Updated playbook on ${selectedIds.size} trades`, 'success');
+                toast(`Updated playbook on ${targetIds.size} trades`, 'success');
                 handle.close();
-                render();
               },
             },
             'Apply',
@@ -616,6 +685,8 @@ export function renderTradesPage(container: HTMLElement): () => void {
     };
 
     const openAddTagMistakeModal = () => {
+      const targetIds = getVisibleSelectedIds();
+      if (targetIds.size === 0) return;
       const kindSelect = h(
         'select',
         { className: 'tz-select' },
@@ -629,7 +700,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
       }) as HTMLInputElement;
 
       const handle = mountModal({
-        title: `Tag ${selectedIds.size} Selected Trades`,
+        title: `Tag ${targetIds.size} Selected Trades`,
         size: 'sm',
         body: h(
           'div',
@@ -672,7 +743,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
                 const kind = kindSelect.value;
                 updateState((s) => {
                   for (const t of s.trades) {
-                    if (!selectedIds.has(t.id)) continue;
+                    if (!targetIds.has(t.id)) continue;
                     if (kind === 'mistake') {
                       if (!t.mistakes.includes(val)) t.mistakes.push(val);
                     } else {
@@ -680,9 +751,8 @@ export function renderTradesPage(container: HTMLElement): () => void {
                     }
                   }
                 });
-                toast(`Added ${kind} "${val}" to ${selectedIds.size} trades`, 'success');
+                toast(`Added ${kind} "${val}" to ${targetIds.size} trades`, 'success');
                 handle.close();
-                render();
               },
             },
             'Apply',
@@ -692,7 +762,9 @@ export function renderTradesPage(container: HTMLElement): () => void {
     };
 
     const openDeleteConfirmModal = () => {
-      const count = selectedIds.size;
+      const targetIds = getVisibleSelectedIds();
+      const count = targetIds.size;
+      if (count === 0) return;
       const handle = mountModal({
         title: `Delete ${count} ${count === 1 ? 'Trade' : 'Trades'}?`,
         size: 'sm',
@@ -709,12 +781,11 @@ export function renderTradesPage(container: HTMLElement): () => void {
               type: 'button',
               className: 'tz-btn tz-btn-danger',
               onClick: () => {
-                const ids = [...selectedIds];
+                const ids = [...targetIds];
                 selectedIds.clear();
                 deleteTrades(ids);
                 handle.close();
                 toast(`Deleted ${count} trades`, 'success');
-                render();
               },
             },
             icon('trash-2', 14),
@@ -726,6 +797,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
 
     const renderBulkBar = () => {
       bulkSlot.innerHTML = '';
+      pruneSelectionToVisible();
       if (selectedIds.size === 0) return;
 
       bulkSlot.appendChild(
@@ -759,13 +831,14 @@ export function renderTradesPage(container: HTMLElement): () => void {
               className: 'tz-btn tz-btn-sm',
               style: { background: 'rgba(255,255,255,0.08)', color: '#fff' },
               onClick: () => {
+                const targetIds = getVisibleSelectedIds();
+                if (targetIds.size === 0) return;
                 updateState((s) => {
                   for (const t of s.trades) {
-                    if (selectedIds.has(t.id)) t.reviewed = true;
+                    if (targetIds.has(t.id)) t.reviewed = true;
                   }
                 });
-                toast(`Marked ${selectedIds.size} trades as reviewed`, 'success');
-                render();
+                toast(`Marked ${targetIds.size} trades as reviewed`, 'success');
               },
             },
             icon('check', 13),
@@ -778,13 +851,14 @@ export function renderTradesPage(container: HTMLElement): () => void {
               className: 'tz-btn tz-btn-sm',
               style: { background: 'rgba(255,255,255,0.08)', color: '#fff' },
               onClick: () => {
+                const targetIds = getVisibleSelectedIds();
+                if (targetIds.size === 0) return;
                 updateState((s) => {
                   for (const t of s.trades) {
-                    if (selectedIds.has(t.id)) t.reviewed = false;
+                    if (targetIds.has(t.id)) t.reviewed = false;
                   }
                 });
-                toast(`Unreviewed ${selectedIds.size} trades`, 'info');
-                render();
+                toast(`Unreviewed ${targetIds.size} trades`, 'info');
               },
             },
             'Unreview',
@@ -817,7 +891,8 @@ export function renderTradesPage(container: HTMLElement): () => void {
               className: 'tz-btn tz-btn-sm',
               style: { background: 'rgba(255,255,255,0.08)', color: '#fff' },
               onClick: () => {
-                const subset = getState().trades.filter((t) => selectedIds.has(t.id));
+                const targetIds = getVisibleSelectedIds();
+                const subset = sorted.filter((t) => targetIds.has(t.id));
                 const csv = tradesToCSV(subset, getState().accounts);
                 downloadFile(`tradezella-selected-${subset.length}.csv`, csv, 'text/csv;charset=utf-8');
                 toast(`Exported ${subset.length} selected trades`, 'success');
@@ -907,17 +982,18 @@ export function renderTradesPage(container: HTMLElement): () => void {
         return;
       }
 
-      const allOnPageSelected =
-        pageRows.length > 0 && pageRows.every((r) => selectedIds.has(r.id));
-      const someOnPageSelected = pageRows.some((r) => selectedIds.has(r.id));
-
       const masterCb = h('input', {
         type: 'checkbox',
         className: 'tz-checkbox',
-        checked: allOnPageSelected,
         'aria-label': 'Select all trades on page',
       }) as HTMLInputElement;
-      masterCb.indeterminate = someOnPageSelected && !allOnPageSelected;
+      const syncMasterCheckbox = () => {
+        const all = pageRows.length > 0 && pageRows.every((r) => selectedIds.has(r.id));
+        const some = pageRows.some((r) => selectedIds.has(r.id));
+        masterCb.checked = all;
+        masterCb.indeterminate = some && !all;
+      };
+      syncMasterCheckbox();
       masterCb.addEventListener('change', () => {
         if (masterCb.checked) pageRows.forEach((r) => selectedIds.add(r.id));
         else pageRows.forEach((r) => selectedIds.delete(r.id));
@@ -956,6 +1032,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
         const acct = getAccountById(t.accountId);
         const pnlColor =
           t.netPnl > 0 ? 'var(--profit-strong)' : t.netPnl < 0 ? 'var(--loss-strong)' : 'var(--text-secondary)';
+        const safeRating = Math.max(0, Math.min(5, Math.round(Number(t.rating) || 0)));
 
         const rowCb = h('input', {
           type: 'checkbox',
@@ -968,6 +1045,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
           if (rowCb.checked) selectedIds.add(t.id);
           else selectedIds.delete(t.id);
           trEl.classList.toggle('tz-table-row-selected', rowCb.checked);
+          syncMasterCheckbox();
           renderBulkBar();
         });
 
@@ -997,7 +1075,6 @@ export function renderTradesPage(container: HTMLElement): () => void {
               e.stopPropagation();
               const nextRev = !t.reviewed;
               updateTrade(t.id, { reviewed: nextRev });
-              render();
             },
           },
           icon('check', 12),
@@ -1091,10 +1168,10 @@ export function renderTradesPage(container: HTMLElement): () => void {
               )
             : null,
           visibleCols.has('mae')
-            ? h('td', { className: 'text-right num text-xs text-loss nowrap', style: { padding: '7px 8px' } }, fmt(t.mae, true, t))
+            ? h('td', { className: 'text-right num text-xs text-loss nowrap', style: { padding: '7px 8px' } }, fmtMoney(t.mae, true))
             : null,
           visibleCols.has('mfe')
-            ? h('td', { className: 'text-right num text-xs text-profit nowrap', style: { padding: '7px 8px' } }, fmt(t.mfe, true, t))
+            ? h('td', { className: 'text-right num text-xs text-profit nowrap', style: { padding: '7px 8px' } }, fmtMoney(t.mfe, true))
             : null,
           visibleCols.has('duration')
             ? h('td', { className: 'text-right num text-xs text-muted nowrap', style: { padding: '7px 8px' } }, formatDuration(t.durationMinutes))
@@ -1131,7 +1208,7 @@ export function renderTradesPage(container: HTMLElement): () => void {
             ? h(
                 'td',
                 { className: 'text-center nowrap', style: { color: 'var(--warning)', fontSize: '11px', padding: '7px 6px' } },
-                `${'★'.repeat(t.rating)}${'☆'.repeat(5 - t.rating)}`,
+                `${'★'.repeat(safeRating)}${'☆'.repeat(5 - safeRating)}`,
               )
             : null,
           h('td', { className: 'text-center', style: { padding: '7px 8px 7px 6px' } }, reviewBtn),
@@ -1219,7 +1296,14 @@ export function renderTradesPage(container: HTMLElement): () => void {
   };
 
   render();
-  return disposePopover;
+  return () => {
+    disposed = true;
+    if (cancelPendingSearch) {
+      cancelPendingSearch();
+      cancelPendingSearch = null;
+    }
+    disposePopover();
+  };
 }
 
 function buildMiniKpi(label: string, value: string, meta: string, valueColor: string): HTMLElement {

@@ -145,17 +145,28 @@ export function icon(name: string, size = 18, className = ''): SVGSVGElement {
   svg.setAttribute('stroke-linejoin', 'round');
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('class', className ? `tz-icon ${className}` : 'tz-icon');
-  svg.innerHTML = ICON_PATHS[name] || ICON_PATHS['info'];
+  svg.innerHTML = Object.hasOwn(ICON_PATHS, name) ? ICON_PATHS[name] : ICON_PATHS['info'];
   return svg;
+}
+
+function escapeAttr(input: string): string {
+  return String(input)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 /**
  * Returns inline SVG markup string for template-literal use.
  */
 export function iconHtml(name: string, size = 18, className = ''): string {
-  const cls = className ? `tz-icon ${className}` : 'tz-icon';
-  const body = ICON_PATHS[name] || ICON_PATHS['info'];
-  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class="${cls}">${body}</svg>`;
+  const numSize = Number(size);
+  const safeSize = Number.isFinite(numSize) && numSize > 0 ? numSize : 18;
+  const cls = className ? `tz-icon ${escapeAttr(className)}` : 'tz-icon';
+  const body = Object.hasOwn(ICON_PATHS, name) ? ICON_PATHS[name] : ICON_PATHS['info'];
+  return `<svg width="${safeSize}" height="${safeSize}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class="${cls}">${body}</svg>`;
 }
 
 let logoGradSeq = 0;

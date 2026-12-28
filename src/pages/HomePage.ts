@@ -6,7 +6,7 @@
    ========================================================================== */
 
 import { renderMiniSparkline } from '../lib/charts';
-import { clsx, debounce, h, setHtml, toast } from '../lib/dom';
+import { clsx, h, setHtml, toast } from '../lib/dom';
 import { icon } from '../lib/icons';
 import {
   formatDisplayMetric,
@@ -42,7 +42,9 @@ import {
 
 /* ---------------------- Module-Level Local UI State ----------------------- */
 
-const TODAY_KEY = '2026-12-22';
+function getTodayKey(): string {
+  return toDateKey(new Date().toISOString());
+}
 
 const DEFAULT_CHECKLIST_LABELS = [
   'Check high-impact economic calendar (ET)',
@@ -64,7 +66,7 @@ const BIAS_OPTIONS: Array<{ value: MarketBias; label: string; color: string; bg:
 const MOOD_OPTIONS = ['Focused', 'Calm', 'Confident', 'Cautious', 'Anxious', 'Impatient'];
 
 const homeState = {
-  selectedDate: TODAY_KEY,
+  selectedDate: getTodayKey(),
   econHighOnly: false,
   lastSavedLabel: 'Synced',
 };
@@ -83,7 +85,7 @@ function shiftDateKey(dateKey: string, deltaDays: number): string {
 
 function makeDefaultChecklist(): JournalChecklistItem[] {
   return DEFAULT_CHECKLIST_LABELS.map((label, i) => ({
-    id: `chk-${Date.now().toString(36)}-${i}`,
+    id: `chk-def-${i}`,
     label,
     checked: false,
   }));
@@ -108,7 +110,7 @@ function ensureJournalEntry(state: AppState, dateKey: string): DailyJournalEntry
       energyLevel: 4,
     };
     state.journalEntries.push(entry);
-  } else if (!entry.checklist || entry.checklist.length === 0) {
+  } else if (entry.checklist === undefined) {
     entry.checklist = makeDefaultChecklist();
   }
   return entry;
@@ -119,9 +121,7 @@ function readJournalPreview(state: AppState, dateKey: string): DailyJournalEntry
   if (found) {
     return {
       ...found,
-      checklist: found.checklist && found.checklist.length > 0
-        ? found.checklist
-        : DEFAULT_CHECKLIST_LABELS.map((label, i) => ({ id: `chk-def-${i}`, label, checked: false })),
+      checklist: found.checklist !== undefined ? found.checklist : makeDefaultChecklist(),
     };
   }
   return {
@@ -136,7 +136,7 @@ function readJournalPreview(state: AppState, dateKey: string): DailyJournalEntry
     attachments: [],
     reviewed: false,
     marketBias: 'Neutral',
-    checklist: DEFAULT_CHECKLIST_LABELS.map((label, i) => ({ id: `chk-def-${i}`, label, checked: false })),
+    checklist: makeDefaultChecklist(),
     energyLevel: 4,
   };
 }
@@ -150,7 +150,10 @@ function fmtMoney(
   if (mode === 'privacy') return '••••';
   if (mode === 'percentage' && opts?.trade) return formatPercent(opts.trade.roiPct, 2, opts.signed ?? true);
   if (mode === 'r_multiple' && opts?.trade) return formatR(opts.trade.realizedR, 2, opts.signed ?? true);
-  if (mode === 'dollars') {
+  if (
+    mode === 'dollars' ||
+    (!opts?.trade && (mode === 'ticks' || mode === 'pips' || mode === 'points'))
+  ) {
     return formatCurrency(usd, currency, { signed: opts?.signed ?? true, compact: opts?.compact });
   }
   return formatDisplayMetric(usd, mode, {
@@ -163,7 +166,8 @@ function fmtMoney(
 
 function buildTradeSparkValues(t: Trade): number[] {
   if (t.status === 'Open') {
-    const d = (t.marketPrice ?? t.avgEntry) - t.avgEntry;
+    const raw = (t.marketPrice ?? t.avgEntry) - t.avgEntry;
+    const d = t.side === 'Short' ? -raw : raw;
     return [0, d * 0.25, d * -0.1, d * 0.5, d];
   }
   return t.netPnl >= 0
@@ -214,6 +218,61 @@ function buildAIGamePlanDraft(state: AppState): string {
 
 export function renderHomePage(container: HTMLElement): () => void {
   let disposed = false;
+  let planSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingPlanSave: { dateKey: string; text: string } | null = null;
+  let activeSaveStatusEl: HTMLElement | null = null;
+
+  const commitPlanSave = (dateKey: string, text: string) => {
+    updateState(
+      (s) => {
+        const target = ensureJournalEntry(s, dateKey);
+        target.preMarketPlan = text;
+      },
+      { skipNotify: true },
+    );
+    homeState.lastSavedLabel = 'Saved ✓';
+    if (!disposed && activeSaveStatusEl?.isConnected) {
+      activeSaveStatusEl.textContent = 'Saved ✓';
+    }
+  };
+
+  const cancelPlanSave = () => {
+    if (planSaveTimer !== null) {
+      clearTimeout(planSaveTimer);
+      planSaveTimer = null;
+    }
+    pendingPlanSave = null;
+  };
+
+  const flushPlanSave = () => {
+    if (planSaveTimer !== null) {
+      clearTimeout(planSaveTimer);
+      planSaveTimer = null;
+    }
+    if (pendingPlanSave) {
+      const { dateKey, text } = pendingPlanSave;
+      pendingPlanSave = null;
+      commitPlanSave(dateKey, text);
+    }
+  };
+
+  const schedulePlanSave = (dateKey: string, text: string) => {
+    if (pendingPlanSave && pendingPlanSave.dateKey !== dateKey) {
+      flushPlanSave();
+    }
+    if (planSaveTimer !== null) clearTimeout(planSaveTimer);
+    pendingPlanSave = { dateKey, text };
+    planSaveTimer = setTimeout(() => {
+      planSaveTimer = null;
+      if (disposed || !pendingPlanSave) {
+        pendingPlanSave = null;
+        return;
+      }
+      const { dateKey: dk, text: txt } = pendingPlanSave;
+      pendingPlanSave = null;
+      commitPlanSave(dk, txt);
+    }, 320);
+  };
 
   const rerenderLocal = () => {
     if (disposed || !container.isConnected) return;
@@ -222,17 +281,28 @@ export function renderHomePage(container: HTMLElement): () => void {
 
   const renderInternal = () => {
     const state = getState();
+    const todayKey = getTodayKey();
+    const currentMonthKey = todayKey.slice(0, 7);
+    const monthShortLabel = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      month: 'short',
+    }).format(new Date());
     const mode = state.settings.privacyMode ? 'privacy' : state.settings.defaultViewMode;
     const currency = state.settings.currency;
     const initialBalance = getActiveAccountInitialBalance();
     const firstName = state.userProfile.name.split(' ')[0] || 'Trader';
 
-    const allLive = state.trades.filter((t) => !t.isBacktest);
+    const selectedAccountIds = state.filters.accountIds;
+    const allLive = state.trades.filter(
+      (t) =>
+        !t.isBacktest &&
+        (selectedAccountIds.length === 0 || selectedAccountIds.includes(t.accountId)),
+    );
     const allClosed = allLive.filter((t) => t.status !== 'Open');
-    const decTrades = allLive.filter((t) => toDateKey(t.closeTime ?? t.openTime).startsWith('2026-12'));
-    const decMetrics = computeDashboardMetrics(decTrades, initialBalance);
+    const monthTrades = allLive.filter((t) => toDateKey(t.closeTime ?? t.openTime).startsWith(currentMonthKey));
+    const monthMetrics = computeDashboardMetrics(monthTrades, initialBalance);
     const overallMetrics = computeDashboardMetrics(allLive, initialBalance);
-    const progress = buildProgressTracker(allLive, state.journalEntries, state.playbooks, 60, TODAY_KEY);
+    const progress = buildProgressTracker(allLive, state.journalEntries, state.playbooks, 60, todayKey);
 
     const entry = readJournalPreview(state, homeState.selectedDate);
     const checklist = entry.checklist ?? [];
@@ -246,6 +316,7 @@ export function renderHomePage(container: HTMLElement): () => void {
 
     const totalPropCount = state.propAccounts.length;
     const healthyPropCount = state.propAccounts.filter((p) => p.status === 'Active' || p.status === 'Passed').length;
+    const breachedPropCount = state.propAccounts.filter((p) => p.status === 'Breached').length;
     const warnPropCount = state.propAccounts.filter((p) => p.status === 'Warning' || p.status === 'Breached').length;
     const maxPropDdPct = state.propAccounts.reduce(
       (max, p) => Math.max(max, p.maxDrawdown > 0 ? (p.currentDrawdown / p.maxDrawdown) * 100 : 0),
@@ -257,18 +328,7 @@ export function renderHomePage(container: HTMLElement): () => void {
       { className: 'text-2xs text-muted', style: { fontWeight: '500' } },
       homeState.lastSavedLabel,
     );
-
-    const persistPlanDebounced = debounce((dateKey: string, text: string) => {
-      updateState(
-        (s) => {
-          const target = ensureJournalEntry(s, dateKey);
-          target.preMarketPlan = text;
-        },
-        { skipNotify: true },
-      );
-      homeState.lastSavedLabel = 'Saved ✓';
-      if (saveStatusEl.isConnected) saveStatusEl.textContent = 'Saved ✓';
-    }, 320);
+    activeSaveStatusEl = saveStatusEl;
 
     /* ---- 1. Greeting Header & Quick Actions ---- */
     const stepperPill = (num: string, label: string, done: boolean, active: boolean) =>
@@ -309,7 +369,7 @@ export function renderHomePage(container: HTMLElement): () => void {
               'span',
               { className: 'tz-badge tz-badge-brand' },
               icon('calendar', 11),
-              'Tuesday, Dec 22, 2026',
+              formatDate(todayKey, 'long'),
             ),
             h(
               'span',
@@ -386,19 +446,19 @@ export function renderHomePage(container: HTMLElement): () => void {
         h(
           'div',
           { className: 'tz-kpi-header' },
-          h('span', { className: 'tz-kpi-label' }, 'Month P&L (Dec)'),
-          h('span', { className: 'tz-badge tz-badge-neutral num', style: { fontSize: '10px' } }, `${decMetrics.totalTrades}t`),
+          h('span', { className: 'tz-kpi-label' }, `Month P&L (${monthShortLabel})`),
+          h('span', { className: 'tz-badge tz-badge-neutral num', style: { fontSize: '10px' } }, `${monthMetrics.totalTrades}t`),
         ),
         h(
           'div',
           {
             className: clsx(
               'tz-kpi-value',
-              mode === 'privacy' ? 'text-primary' : decMetrics.netPnl >= 0 ? 'text-profit' : 'text-loss',
+              mode === 'privacy' ? 'text-primary' : monthMetrics.netPnl >= 0 ? 'text-profit' : 'text-loss',
             ),
             style: { fontSize: '1.35rem' },
           },
-          fmtMoney(decMetrics.netPnl, mode, currency, {
+          fmtMoney(monthMetrics.netPnl, mode, currency, {
             signed: true,
             compact: false,
             initialBalance,
@@ -407,11 +467,11 @@ export function renderHomePage(container: HTMLElement): () => void {
         h(
           'div',
           { className: 'tz-kpi-meta' },
-          h('span', { className: 'num' }, `${decMetrics.totalTradingDays} trading days`),
+          h('span', { className: 'num' }, `${monthMetrics.totalTradingDays} trading days`),
           h(
             'span',
-            { className: decMetrics.dayWinRate >= 50 ? 'text-profit font-semibold' : 'text-loss font-semibold' },
-            `Day WR ${decMetrics.dayWinRate.toFixed(0)}%`,
+            { className: monthMetrics.dayWinRate >= 50 ? 'text-profit font-semibold' : 'text-loss font-semibold' },
+            `Day WR ${monthMetrics.dayWinRate.toFixed(0)}%`,
           ),
         ),
       ),
@@ -480,7 +540,7 @@ export function renderHomePage(container: HTMLElement): () => void {
           type: 'button',
           className: 'tz-kpi-card',
           style: { textAlign: 'left', cursor: 'pointer', gap: '6px' },
-          onClick: () => setRoute('daily-journal', { date: TODAY_KEY }),
+          onClick: () => setRoute('daily-journal', { date: todayKey }),
         },
         h(
           'div',
@@ -511,20 +571,55 @@ export function renderHomePage(container: HTMLElement): () => void {
           h('span', { className: 'tz-kpi-label' }, 'Prop Health'),
           h(
             'span',
-            { className: clsx('tz-badge', warnPropCount > 0 ? 'tz-badge-warn' : 'tz-badge-win'), style: { fontSize: '10px' } },
-            warnPropCount > 0 ? `${warnPropCount} Alert` : 'Healthy',
+            {
+              className: clsx(
+                'tz-badge',
+                totalPropCount === 0
+                  ? 'tz-badge-neutral'
+                  : breachedPropCount > 0
+                    ? 'tz-badge-loss'
+                    : warnPropCount > 0
+                      ? 'tz-badge-warn'
+                      : 'tz-badge-win',
+              ),
+              style: { fontSize: '10px' },
+            },
+            totalPropCount === 0
+              ? 'No accounts'
+              : breachedPropCount > 0
+                ? `${breachedPropCount} Breached`
+                : warnPropCount > 0
+                  ? `${warnPropCount} Alert`
+                  : 'Healthy',
           ),
         ),
-        h('div', { className: 'tz-kpi-value', style: { fontSize: '1.35rem' } }, `${totalPropCount} account${totalPropCount === 1 ? '' : 's'}`),
+        h(
+          'div',
+          { className: 'tz-kpi-value', style: { fontSize: '1.35rem' } },
+          totalPropCount === 0 ? 'No accounts' : `${totalPropCount} account${totalPropCount === 1 ? '' : 's'}`,
+        ),
         h(
           'div',
           { className: 'tz-progress', style: { height: '5px' } },
           h('div', {
-            className: clsx('tz-progress-bar', maxPropDdPct >= 75 ? 'tz-progress-loss' : maxPropDdPct >= 50 ? 'tz-progress-warn' : 'tz-progress-profit'),
-            style: { width: `${Math.min(100, Math.max(6, maxPropDdPct))}%` },
+            className: clsx(
+              'tz-progress-bar',
+              breachedPropCount > 0 || maxPropDdPct >= 75
+                ? 'tz-progress-loss'
+                : warnPropCount > 0 || maxPropDdPct >= 50
+                  ? 'tz-progress-warn'
+                  : 'tz-progress-profit',
+            ),
+            style: { width: `${totalPropCount === 0 ? 0 : Math.min(100, Math.max(0, maxPropDdPct))}%` },
           }),
         ),
-        h('div', { className: 'text-2xs text-muted num' }, `${healthyPropCount} healthy · Peak DD ${maxPropDdPct.toFixed(0)}%`),
+        h(
+          'div',
+          { className: 'text-2xs text-muted num' },
+          totalPropCount === 0
+            ? 'No prop accounts connected'
+            : `${healthyPropCount} healthy · Peak DD ${maxPropDdPct.toFixed(0)}%`,
+        ),
       ),
     );
 
@@ -539,7 +634,7 @@ export function renderHomePage(container: HTMLElement): () => void {
         const val = (e.target as HTMLTextAreaElement).value;
         homeState.lastSavedLabel = 'Saving...';
         saveStatusEl.textContent = 'Saving...';
-        persistPlanDebounced(homeState.selectedDate, val);
+        schedulePlanSave(homeState.selectedDate, val);
       },
     }) as HTMLTextAreaElement;
 
@@ -554,13 +649,16 @@ export function renderHomePage(container: HTMLElement): () => void {
       if (!text) return;
       updateState((s) => {
         const target = ensureJournalEntry(s, homeState.selectedDate);
-        target.checklist!.push({
+        target.checklist = target.checklist ?? [];
+        target.checklist.push({
           id: `chk-${Date.now().toString(36)}`,
           label: text,
           checked: false,
         });
       });
+      newCheckInput.value = '';
       toast('Checklist rule added', 'success');
+      rerenderLocal();
     };
 
     newCheckInput.addEventListener('keydown', (e: KeyboardEvent) => {
@@ -590,6 +688,7 @@ export function renderHomePage(container: HTMLElement): () => void {
                 className: 'tz-btn tz-btn-ghost tz-btn-icon tz-btn-sm',
                 title: 'Previous day',
                 onClick: () => {
+                  flushPlanSave();
                   homeState.selectedDate = shiftDateKey(homeState.selectedDate, -1);
                   rerenderLocal();
                 },
@@ -599,7 +698,7 @@ export function renderHomePage(container: HTMLElement): () => void {
             h(
               'span',
               { className: 'text-xs font-semibold num', style: { padding: '0 8px' } },
-              homeState.selectedDate === TODAY_KEY ? 'Today · Dec 22' : formatDate(homeState.selectedDate, 'weekday'),
+              homeState.selectedDate === todayKey ? `Today · ${formatDate(todayKey, 'short')}` : formatDate(homeState.selectedDate, 'weekday'),
             ),
             h(
               'button',
@@ -608,6 +707,7 @@ export function renderHomePage(container: HTMLElement): () => void {
                 className: 'tz-btn tz-btn-ghost tz-btn-icon tz-btn-sm',
                 title: 'Next day',
                 onClick: () => {
+                  flushPlanSave();
                   homeState.selectedDate = shiftDateKey(homeState.selectedDate, 1);
                   rerenderLocal();
                 },
@@ -626,6 +726,7 @@ export function renderHomePage(container: HTMLElement): () => void {
               type: 'button',
               className: 'tz-btn tz-btn-secondary tz-btn-sm',
               onClick: () => {
+                cancelPlanSave();
                 const draft = buildAIGamePlanDraft(state);
                 planTextarea.value = draft;
                 updateState(
@@ -733,7 +834,9 @@ export function renderHomePage(container: HTMLElement): () => void {
                   onClick: () => {
                     const snippet = '\n- Key Levels: PDH / PDL / ONH / ONL / VWAP\n- Invalidation: ';
                     planTextarea.value = `${planTextarea.value.trim()}${snippet}`;
-                    persistPlanDebounced(homeState.selectedDate, planTextarea.value);
+                    homeState.lastSavedLabel = 'Saving...';
+                    saveStatusEl.textContent = 'Saving...';
+                    schedulePlanSave(homeState.selectedDate, planTextarea.value);
                     planTextarea.focus();
                   },
                 },
@@ -748,7 +851,9 @@ export function renderHomePage(container: HTMLElement): () => void {
                   onClick: () => {
                     const snippet = '\n- IF price sweeps prior low + 5m FVG retest -> THEN Long 0.75R.\n- IF 2 losses -> THEN stop for the session.';
                     planTextarea.value = `${planTextarea.value.trim()}${snippet}`;
-                    persistPlanDebounced(homeState.selectedDate, planTextarea.value);
+                    homeState.lastSavedLabel = 'Saving...';
+                    saveStatusEl.textContent = 'Saving...';
+                    schedulePlanSave(homeState.selectedDate, planTextarea.value);
                     planTextarea.focus();
                   },
                 },
@@ -946,90 +1051,111 @@ export function renderHomePage(container: HTMLElement): () => void {
       h(
         'div',
         { className: 'tz-card-body', style: { padding: '8px 14px 12px' } },
-        h(
-          'div',
-          { className: 'tz-table-wrap', style: { border: '0' } },
-          h(
-            'table',
-            { className: 'tz-table tz-table-compact' },
-            h(
-              'thead',
-              null,
+        combinedRecent.length === 0
+          ? h(
+              'div',
+              {
+                className: 'flex-col items-center gap-2 text-center',
+                style: { padding: '24px 12px' },
+              },
+              h('div', { className: 'text-sm font-semibold text-primary' }, 'No trades logged yet'),
+              h('div', { className: 'text-xs text-muted' }, 'Add a trade manually or import broker/MT5 history to track recent activity here.'),
               h(
-                'tr',
-                null,
-                h('th', null, 'Symbol'),
-                h('th', null, 'Date'),
-                h('th', null, 'Setup'),
-                h('th', null, 'Trend'),
-                h('th', { style: { textAlign: 'right' } }, 'Net P&L'),
-                h('th', { style: { textAlign: 'right' } }, 'R'),
+                'button',
+                {
+                  type: 'button',
+                  className: 'tz-btn tz-btn-primary tz-btn-sm',
+                  style: { marginTop: '4px' },
+                  onClick: () => openImportModal('manual'),
+                },
+                icon('plus', 13),
+                'Add Trade',
+              ),
+            )
+          : h(
+              'div',
+              { className: 'tz-table-wrap', style: { border: '0' } },
+              h(
+                'table',
+                { className: 'tz-table tz-table-compact' },
+                h(
+                  'thead',
+                  null,
+                  h(
+                    'tr',
+                    null,
+                    h('th', null, 'Symbol'),
+                    h('th', null, 'Date'),
+                    h('th', null, 'Setup'),
+                    h('th', null, 'Trend'),
+                    h('th', { style: { textAlign: 'right' } }, 'Net P&L'),
+                    h('th', { style: { textAlign: 'right' } }, 'R'),
+                  ),
+                ),
+                h(
+                  'tbody',
+                  null,
+                  ...combinedRecent.map((t) => {
+                    const sparkHost = h('div', { style: { width: '56px' } });
+                    setHtml(
+                      sparkHost,
+                      renderMiniSparkline(
+                        buildTradeSparkValues(t),
+                        56,
+                        20,
+                        t.status === 'Open' ? 'var(--info)' : t.netPnl >= 0 ? 'var(--profit)' : 'var(--loss)',
+                      ),
+                    );
+                    return h(
+                      'tr',
+                      {
+                        className: 'tz-table-row-clickable',
+                        onClick: () => setRoute('trade-detail', { tradeId: t.id }),
+                      },
+                      h(
+                        'td',
+                        null,
+                        h(
+                          'div',
+                          { className: 'flex items-center gap-2' },
+                          h('span', { className: t.side === 'Long' ? 'tz-pill-long' : 'tz-pill-short' }, t.side === 'Long' ? 'L' : 'S'),
+                          h('span', { className: 'font-semibold text-primary' }, t.symbol),
+                          t.status === 'Open' ? h('span', { className: 'tz-badge tz-badge-open', style: { fontSize: '9px', padding: '0 5px' } }, 'OPEN') : null,
+                        ),
+                      ),
+                      h('td', { className: 'text-muted nowrap' }, formatDate(t.closeTime ?? t.openTime, 'short')),
+                      h('td', { className: 'text-secondary truncate', style: { maxWidth: '150px' } }, t.setup ?? t.assetClass),
+                      h('td', null, sparkHost),
+                      h(
+                        'td',
+                        {
+                          className: clsx(
+                            'font-bold num',
+                            mode === 'privacy' ? 'text-primary' : t.netPnl > 0 ? 'text-profit' : t.netPnl < 0 ? 'text-loss' : 'text-muted',
+                          ),
+                          style: { textAlign: 'right' },
+                        },
+                        fmtMoney(t.netPnl, mode, currency, { trade: t, signed: true }),
+                      ),
+                      h(
+                        'td',
+                        {
+                          className: clsx('num text-muted', t.realizedR > 0 ? 'text-profit' : t.realizedR < 0 ? 'text-loss' : ''),
+                          style: { textAlign: 'right' },
+                        },
+                        t.status === 'Open' ? '—' : formatR(t.realizedR, 2, true),
+                      ),
+                    );
+                  }),
+                ),
               ),
             ),
-            h(
-              'tbody',
-              null,
-              ...combinedRecent.map((t) => {
-                const sparkHost = h('div', { style: { width: '56px' } });
-                setHtml(
-                  sparkHost,
-                  renderMiniSparkline(
-                    buildTradeSparkValues(t),
-                    56,
-                    20,
-                    t.status === 'Open' ? 'var(--info)' : t.netPnl >= 0 ? 'var(--profit)' : 'var(--loss)',
-                  ),
-                );
-                return h(
-                  'tr',
-                  {
-                    className: 'tz-table-row-clickable',
-                    onClick: () => setRoute('trade-detail', { tradeId: t.id }),
-                  },
-                  h(
-                    'td',
-                    null,
-                    h(
-                      'div',
-                      { className: 'flex items-center gap-2' },
-                      h('span', { className: t.side === 'Long' ? 'tz-pill-long' : 'tz-pill-short' }, t.side === 'Long' ? 'L' : 'S'),
-                      h('span', { className: 'font-semibold text-primary' }, t.symbol),
-                      t.status === 'Open' ? h('span', { className: 'tz-badge tz-badge-open', style: { fontSize: '9px', padding: '0 5px' } }, 'OPEN') : null,
-                    ),
-                  ),
-                  h('td', { className: 'text-muted nowrap' }, formatDate(t.closeTime ?? t.openTime, 'short')),
-                  h('td', { className: 'text-secondary truncate', style: { maxWidth: '150px' } }, t.setup ?? t.assetClass),
-                  h('td', null, sparkHost),
-                  h(
-                    'td',
-                    {
-                      className: clsx(
-                        'font-bold num',
-                        mode === 'privacy' ? 'text-primary' : t.netPnl > 0 ? 'text-profit' : t.netPnl < 0 ? 'text-loss' : 'text-muted',
-                      ),
-                      style: { textAlign: 'right' },
-                    },
-                    fmtMoney(t.netPnl, mode, currency, { trade: t, signed: true }),
-                  ),
-                  h(
-                    'td',
-                    {
-                      className: clsx('num text-muted', t.realizedR > 0 ? 'text-profit' : t.realizedR < 0 ? 'text-loss' : ''),
-                      style: { textAlign: 'right' },
-                    },
-                    t.status === 'Open' ? '—' : formatR(t.realizedR, 2, true),
-                  ),
-                );
-              }),
-            ),
-          ),
-        ),
       ),
     );
 
     /* ---- 4. Right Column: Economic Calendar, Zella AI Briefing, Prop Guardrails ---- */
     const upcomingEvents = state.economicEvents
-      .filter((e) => e.date >= TODAY_KEY)
+      .filter((e) => e.date >= todayKey)
       .filter((e) => (!homeState.econHighOnly ? true : e.impact === 'High'))
       .sort((a, b) => `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`))
       .slice(0, 7);
@@ -1090,8 +1216,8 @@ export function renderHomePage(container: HTMLElement): () => void {
                   style: {
                     padding: '9px 11px',
                     borderRadius: 'var(--radius-md)',
-                    border: `1px solid ${ev.date === TODAY_KEY ? 'var(--brand-border)' : 'var(--border-subtle)'}`,
-                    background: ev.date === TODAY_KEY ? 'var(--brand-soft)' : 'var(--bg-subtle)',
+                    border: `1px solid ${ev.date === todayKey ? 'var(--brand-border)' : 'var(--border-subtle)'}`,
+                    background: ev.date === todayKey ? 'var(--brand-soft)' : 'var(--bg-subtle)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: '4px',
@@ -1105,7 +1231,7 @@ export function renderHomePage(container: HTMLElement): () => void {
                     { className: 'flex items-center gap-2 min-w-0' },
                     h('span', { className: clsx('tz-badge', impactBadgeClass(ev.impact)), style: { fontSize: '9px', padding: '1px 6px' } }, ev.impact.toUpperCase()),
                     h('span', { className: 'text-2xs font-bold text-primary' }, ev.currency),
-                    h('span', { className: 'text-2xs text-muted num' }, `${ev.date === TODAY_KEY ? 'TODAY' : formatDate(ev.date, 'short')} · ${ev.time}`),
+                    h('span', { className: 'text-2xs text-muted num' }, `${ev.date === todayKey ? 'TODAY' : formatDate(ev.date, 'short')} · ${ev.time}`),
                   ),
                 ),
                 h('div', { className: 'text-xs font-semibold text-primary' }, ev.title),
@@ -1128,16 +1254,28 @@ export function renderHomePage(container: HTMLElement): () => void {
       state.journalEntries,
       state.playbooks,
       state.propAccounts,
+      { currency, privacy: mode === 'privacy', initialBalance },
     );
 
-    const activeAlerts = state.aiAgents
+    const rawBriefingSummary = briefing.summary.replace(/\*\*/g, '');
+    const briefingSummary =
+      mode === 'privacy'
+        ? rawBriefingSummary.replace(
+            /[+-]?\s*(?:[$₹€£]\s*[\d,.]+(?:[KMB]|Cr|L)?|[\d,.]+(?:[KMB]|Cr|L)?\s*[$₹€£])/g,
+            '••••',
+          )
+        : rawBriefingSummary;
+
+    const allActiveAlerts = state.aiAgents
+      .filter((agent) => agent.active)
       .flatMap((agent) =>
         agent.alerts
           .filter((a) => !a.dismissed)
           .map((alert) => ({ agent, alert })),
       )
-      .sort((a, b) => new Date(b.alert.timestamp).getTime() - new Date(a.alert.timestamp).getTime())
-      .slice(0, 3);
+      .sort((a, b) => new Date(b.alert.timestamp).getTime() - new Date(a.alert.timestamp).getTime());
+    const totalUnreadAlerts = allActiveAlerts.length;
+    const activeAlerts = allActiveAlerts.slice(0, 3);
 
     const aiBriefingCard = h(
       'div',
@@ -1178,7 +1316,7 @@ export function renderHomePage(container: HTMLElement): () => void {
           h(
             'div',
             { className: 'text-xs text-secondary', style: { lineHeight: '1.5' } },
-            briefing.summary.replace(/\*\*/g, ''),
+            briefingSummary,
           ),
           h(
             'div',
@@ -1206,7 +1344,7 @@ export function renderHomePage(container: HTMLElement): () => void {
         h(
           'div',
           { className: 'flex items-center justify-between' },
-          h('span', { className: 'text-2xs font-bold uppercase text-muted' }, `Active Agent Alerts (${activeAlerts.length})`),
+          h('span', { className: 'text-2xs font-bold uppercase text-muted' }, `Active Agent Alerts (${totalUnreadAlerts})`),
           h(
             'button',
             {
@@ -1289,66 +1427,94 @@ export function renderHomePage(container: HTMLElement): () => void {
       h(
         'div',
         { className: 'tz-card-body flex-col', style: { gap: '10px', padding: '12px 14px' } },
-        ...state.propAccounts.map((p) => {
-          const targetPct = p.profitTarget > 0 ? Math.max(0, Math.min(100, (p.currentProfit / p.profitTarget) * 100)) : 100;
-          const ddPct = p.maxDrawdown > 0 ? Math.max(0, Math.min(100, (p.currentDrawdown / p.maxDrawdown) * 100)) : 0;
-          const dllPct = p.dailyLossLimit > 0 ? Math.max(0, Math.min(100, (p.currentDailyLoss / p.dailyLossLimit) * 100)) : 0;
-          const badge =
-            p.status === 'Passed'
-              ? 'tz-badge-win'
-              : p.status === 'Warning'
-                ? 'tz-badge-warn'
-                : p.status === 'Breached'
-                  ? 'tz-badge-loss'
-                  : 'tz-badge-info';
-          return h(
-            'button',
-            {
-              type: 'button',
-              onClick: () => setRoute('prop-firm'),
-              style: {
-                textAlign: 'left',
-                padding: '10px 12px',
-                borderRadius: 'var(--radius-md)',
-                border: '1px solid var(--border)',
-                background: 'var(--bg-subtle)',
-                cursor: 'pointer',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '6px',
+        state.propAccounts.length === 0
+          ? h(
+              'div',
+              {
+                className: 'flex-col items-center gap-2 text-center',
+                style: { padding: '18px 10px' },
               },
-            },
-            h(
-              'div',
-              { className: 'flex items-center justify-between gap-2' },
-              h('span', { className: 'text-xs font-semibold text-primary truncate' }, `${p.firm} — ${p.program}`),
-              h('span', { className: clsx('tz-badge', badge), style: { fontSize: '9px', padding: '1px 6px' } }, p.status),
-            ),
-            h(
-              'div',
-              { className: 'flex items-center justify-between text-2xs text-muted num' },
-              h('span', null, `Target ${targetPct.toFixed(0)}%`),
-              h('span', null, `DLL ${dllPct.toFixed(0)}% · DD ${ddPct.toFixed(0)}%`),
-            ),
-            h(
-              'div',
-              { className: 'grid grid-cols-2 gap-2' },
+              h('div', { className: 'text-xs font-semibold text-primary' }, 'No prop firm accounts connected'),
+              h('div', { className: 'text-2xs text-muted' }, 'Connect an evaluation or funded account to monitor daily loss and drawdown guardrails.'),
               h(
-                'div',
-                { className: 'tz-progress', style: { height: '5px' } },
-                h('div', { className: 'tz-progress-bar tz-progress-profit', style: { width: `${targetPct}%` } }),
+                'button',
+                {
+                  type: 'button',
+                  className: 'tz-btn tz-btn-secondary tz-btn-sm',
+                  style: { marginTop: '4px' },
+                  onClick: () => setRoute('prop-firm'),
+                },
+                icon('plus', 13),
+                'Connect Prop Account',
               ),
-              h(
-                'div',
-                { className: 'tz-progress', style: { height: '5px' } },
-                h('div', {
-                  className: clsx('tz-progress-bar', ddPct >= 75 ? 'tz-progress-loss' : ddPct >= 50 ? 'tz-progress-warn' : 'tz-progress-brand'),
-                  style: { width: `${ddPct}%` },
-                }),
-              ),
-            ),
-          );
-        }),
+            )
+          : state.propAccounts.map((p) => {
+              const targetPct = p.profitTarget > 0 ? Math.max(0, Math.min(100, (p.currentProfit / p.profitTarget) * 100)) : 100;
+              const ddPct = p.maxDrawdown > 0 ? Math.max(0, Math.min(100, (p.currentDrawdown / p.maxDrawdown) * 100)) : 0;
+              const dllPct = p.dailyLossLimit > 0 ? Math.max(0, Math.min(100, (p.currentDailyLoss / p.dailyLossLimit) * 100)) : 0;
+              const badge =
+                p.status === 'Passed'
+                  ? 'tz-badge-win'
+                  : p.status === 'Warning'
+                    ? 'tz-badge-warn'
+                    : p.status === 'Breached'
+                      ? 'tz-badge-loss'
+                      : 'tz-badge-info';
+              return h(
+                'button',
+                {
+                  type: 'button',
+                  onClick: () => setRoute('prop-firm'),
+                  style: {
+                    textAlign: 'left',
+                    padding: '10px 12px',
+                    borderRadius: 'var(--radius-md)',
+                    border: '1px solid var(--border)',
+                    background: 'var(--bg-subtle)',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                  },
+                },
+                h(
+                  'div',
+                  { className: 'flex items-center justify-between gap-2' },
+                  h('span', { className: 'text-xs font-semibold text-primary truncate' }, `${p.firm} — ${p.program}`),
+                  h('span', { className: clsx('tz-badge', badge), style: { fontSize: '9px', padding: '1px 6px' } }, p.status),
+                ),
+                h(
+                  'div',
+                  { className: 'flex items-center justify-between text-2xs text-muted num' },
+                  h('span', null, `Target ${targetPct.toFixed(0)}%`),
+                  h('span', null, `DLL ${dllPct.toFixed(0)}% · DD ${ddPct.toFixed(0)}%`),
+                ),
+                h(
+                  'div',
+                  { className: 'grid grid-cols-2 gap-2' },
+                  h(
+                    'div',
+                    { className: 'tz-progress', style: { height: '5px' } },
+                    h('div', { className: 'tz-progress-bar tz-progress-profit', style: { width: `${targetPct}%` } }),
+                  ),
+                  h(
+                    'div',
+                    { className: 'tz-progress', style: { height: '5px' } },
+                    h('div', {
+                      className: clsx(
+                        'tz-progress-bar',
+                        p.status === 'Breached' || ddPct >= 75
+                          ? 'tz-progress-loss'
+                          : ddPct >= 50
+                            ? 'tz-progress-warn'
+                            : 'tz-progress-brand',
+                      ),
+                      style: { width: `${ddPct}%` },
+                    }),
+                  ),
+                ),
+              );
+            }),
       ),
     );
 
@@ -1375,5 +1541,6 @@ export function renderHomePage(container: HTMLElement): () => void {
 
   return () => {
     disposed = true;
+    cancelPlanSave();
   };
 }

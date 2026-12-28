@@ -11,7 +11,7 @@ dist/
 !.env.example
 
 # Local persisted app state & MT5 connection hashes
-data/
+/data/
 *.tmp
 
 # Logs & OS files

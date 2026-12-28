@@ -250,6 +250,13 @@ function fmtMoney(val: number, opts: { compact?: boolean; signed?: boolean; deci
   return formatCurrency(val, currency, { ...opts, privacy });
 }
 
+function fmtVolume(v: number): string {
+  if (!Number.isFinite(v)) return '—';
+  if (v % 1 === 0) return formatNumber(v, 0);
+  const abs1 = Math.round(Math.abs(v) * 10) / 10;
+  return formatNumber(v, Math.abs(Math.abs(v) - abs1) < 1e-9 ? 1 : 2);
+}
+
 function fmtQuickMetric(row: ReportRow, metric: QuickMetric, compact = false): string {
   switch (metric) {
     case 'netPnl':
@@ -263,7 +270,7 @@ function fmtQuickMetric(row: ReportRow, metric: QuickMetric, compact = false): s
     case 'trades':
       return String(row.trades);
     case 'totalVolume':
-      return formatNumber(row.totalVolume, row.totalVolume % 1 === 0 ? 0 : 1);
+      return fmtVolume(row.totalVolume);
   }
 }
 
@@ -274,7 +281,7 @@ function metricValue(row: ReportRow, metric: QuickMetric): number {
     case 'winRate':
       return row.winRate;
     case 'profitFactor':
-      return Math.min(row.profitFactor, 10);
+      return row.profitFactor;
     case 'avgR':
       return row.avgR;
     case 'trades':
@@ -318,18 +325,60 @@ function getBucketTrades(
   return trades.filter((t) => tradeMatchesBucket(t, dim, key));
 }
 
+const NY_PARTS_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  weekday: 'short',
+  hourCycle: 'h23',
+});
+
+const WEEKDAY_INDEX: Record<string, string> = {
+  Sun: '0',
+  Mon: '1',
+  Tue: '2',
+  Wed: '3',
+  Thu: '4',
+  Fri: '5',
+  Sat: '6',
+};
+
+function getNyBucketParts(iso: string): { year: string; month: string; hour: string; dow: string } | null {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = NY_PARTS_FMT.formatToParts(d);
+  let year = '';
+  let month = '';
+  let hour = '00';
+  let dow = '';
+  for (const part of parts) {
+    if (part.type === 'year') year = part.value;
+    else if (part.type === 'month') month = part.value;
+    else if (part.type === 'hour') {
+      const h = Number(part.value);
+      hour = String(h === 24 ? 0 : h).padStart(2, '0');
+    } else if (part.type === 'weekday') {
+      dow = WEEKDAY_INDEX[part.value] ?? '';
+    }
+  }
+  return { year, month, hour, dow };
+}
+
 function tradeMatchesBucket(trade: Trade, dim: ReportDimension, key: string): boolean {
-  const openDt = new Date(trade.openTime);
-  const etDt = new Date(openDt.getTime() - 5 * 3600 * 1000);
   switch (dim) {
-    case 'dayOfWeek':
-      return String(etDt.getUTCDay()) === key;
-    case 'hourOfDay':
-      return String(etDt.getUTCHours()).padStart(2, '0') === key;
+    case 'dayOfWeek': {
+      const ny = getNyBucketParts(trade.openTime);
+      return ny ? ny.dow === key : key === 'unknown';
+    }
+    case 'hourOfDay': {
+      const ny = getNyBucketParts(trade.openTime);
+      return ny ? ny.hour === key : key === 'unknown';
+    }
     case 'month': {
-      const y = etDt.getUTCFullYear();
-      const m = etDt.getUTCMonth();
-      return `${y}-${String(m + 1).padStart(2, '0')}` === key;
+      const ny = getNyBucketParts(trade.openTime);
+      return ny ? `${ny.year}-${ny.month}` === key : key === 'unknown';
     }
     case 'duration': {
       const m = trade.durationMinutes;
@@ -338,7 +387,8 @@ function tradeMatchesBucket(trade: Trade, dim: ReportDimension, key: string): bo
     }
     case 'volume': {
       const q = trade.quantity;
-      const b = q <= 1 ? '1' : q <= 2 ? '2' : q <= 5 ? '3' : q <= 20 ? '4' : q <= 100 ? '5' : '6';
+      const b =
+        q < 0.1 ? '0.1' : q < 0.5 ? '0.5' : q < 1 ? '0.9' : q <= 1 ? '1' : q <= 2 ? '2' : q <= 5 ? '3' : q <= 20 ? '4' : q <= 100 ? '5' : '6';
       return b === key;
     }
     case 'priceRange': {
@@ -387,9 +437,28 @@ function tradeMatchesBucket(trade: Trade, dim: ReportDimension, key: string): bo
 /* -------------------------------------------------------------------------- */
 
 function csvEscape(v: string | number | undefined): string {
-  const s = String(v ?? '');
+  let s = String(v ?? '');
+  if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(s) && !/^-?\d+(?:\.\d+)?$/.test(s)) {
+    s = `'${s}`;
+  }
   if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
   return s;
+}
+
+function getCrossGrandTotalValue(trades: Trade[], metric: CrossTabMetric): number {
+  const m = computeDashboardMetrics(trades, getActiveAccountInitialBalance());
+  switch (metric) {
+    case 'netPnl':
+      return m.netPnl;
+    case 'winRate':
+      return m.winRate;
+    case 'avgR':
+      return m.avgRealizedR;
+    case 'profitFactor':
+      return m.profitFactor;
+    case 'trades':
+      return m.totalTrades;
+  }
 }
 
 function exportCurrentReportCsv(trades: Trade[]): void {
@@ -439,7 +508,7 @@ function exportCurrentReportCsv(trades: Trade[]): void {
 
   if (activeCategory === 'cross') {
     const ct = computeCrossTab(trades, crossRowDim, crossColDim, crossMetric, state.accounts, state.playbooks);
-    const header = [`${crossRowDim} \\ ${crossColDim}`, ...ct.cols.map((c) => c.label), 'Total'];
+    const header = [`${crossRowDim} \\ ${crossColDim}`, ...ct.cols.map((c) => c.label), 'Total'].map(csvEscape);
     const lines = ct.rows.map((r) => {
       const vals = ct.cols.map((c) => {
         const cell = ct.matrix[r.key]?.[c.key];
@@ -448,6 +517,12 @@ function exportCurrentReportCsv(trades: Trade[]): void {
       const tot = ct.rowTotals[r.key];
       return [r.label, ...vals, tot && tot.trades > 0 ? tot.value : ''].map(csvEscape).join(',');
     });
+    const colTotalVals = ct.cols.map((c) => {
+      const tot = ct.colTotals[c.key];
+      return tot && tot.trades > 0 ? tot.value : '';
+    });
+    const grandTotalVal = trades.length > 0 ? getCrossGrandTotalValue(trades, crossMetric) : '';
+    lines.push(['Column Total', ...colTotalVals, grandTotalVal].map(csvEscape).join(','));
     downloadFile(`tradezella-crosstab-${crossRowDim}-x-${crossColDim}-${stamp}.csv`, [header.join(','), ...lines].join('\n'), 'text/csv;charset=utf-8');
     toast('Exported Cross-Analysis matrix CSV', 'success');
     return;
@@ -638,6 +713,7 @@ function resolveIncomingTab(): void {
   const catMatch = CATEGORIES.find((c) => c.id === tab);
   if (catMatch) {
     activeCategory = catMatch.id;
+    chartKindOverride = null;
     return;
   }
   // Match any sub-view id
@@ -645,6 +721,7 @@ function resolveIncomingTab(): void {
     if (cat.subViews?.some((sv) => sv.id === tab)) {
       activeCategory = cat.id;
       activeSubView[cat.id] = tab as SubViewId;
+      chartKindOverride = null;
       return;
     }
   }
@@ -652,11 +729,17 @@ function resolveIncomingTab(): void {
   if (tab === 'mistakes') {
     activeCategory = 'setups';
     activeSubView.setups = 'mistake';
+    chartKindOverride = null;
   } else if (tab === 'playbooks') {
     activeCategory = 'setups';
     activeSubView.setups = 'playbook';
+    chartKindOverride = null;
+  } else if (tab === 'time') {
+    activeCategory = 'datetime';
+    chartKindOverride = null;
   } else if (tab === 'cross-tab' || tab === 'crosstab') {
     activeCategory = 'cross';
+    chartKindOverride = null;
   }
 }
 
@@ -882,6 +965,8 @@ function renderOverviewSection(
             height: 260,
             barFormatter: (v) => fmtMoney(v, { signed: true }),
             lineFormatter: (v) => fmtMoney(v, { signed: true }),
+            barTickFormatter: (v) => fmtMoney(v, { compact: true, signed: true }),
+            lineTickFormatter: (v) => fmtMoney(v, { compact: true, signed: true }),
           },
         ),
       );
@@ -1021,15 +1106,15 @@ function renderDimensionBreakdown(
   const bestRow = [...rawRows].sort((a, b) => b.netPnl - a.netPnl)[0];
   const worstRow = [...rawRows].sort((a, b) => a.netPnl - b.netPnl)[0];
   const eligibleWinRate = rawRows.filter((r) => r.trades >= 2);
-  const highestWrRow = (eligibleWinRate.length > 0 ? eligibleWinRate : rawRows)
+  const highestWrRow = (eligibleWinRate.length > 0 ? eligibleWinRate : [...rawRows])
     .sort((a, b) => b.winRate - a.winRate || b.trades - a.trades)[0];
-  const totalVolume = rawRows.reduce((acc, r) => acc + r.totalVolume, 0);
+  const totalVolume = trades.reduce((acc, t) => acc + t.quantity, 0);
   const maxAbsPnl = Math.max(1, ...rawRows.map((r) => Math.abs(r.netPnl)));
 
   // Optional Mistake summary callout
   const mistakeBanner =
     dim === 'mistake'
-      ? buildMistakeBanner(rawRows)
+      ? buildMistakeBanner(rawRows, trades)
       : null;
 
   const chartHost = h('div', { style: { minHeight: effectiveChartKind === 'horizontal' ? '220px' : '270px' } });
@@ -1067,8 +1152,8 @@ function renderDimensionBreakdown(
       ),
       kpiCard(
         'Total Volume',
-        formatNumber(totalVolume, totalVolume % 1 === 0 ? 0 : 1),
-        `${rawRows.length} buckets • ${trades.length} trade rows`,
+        fmtVolume(totalVolume),
+        `${rawRows.length} buckets • ${trades.length} unique trades`,
         'layers',
         'text-brand',
       ),
@@ -1223,7 +1308,7 @@ function renderDimensionBreakdown(
                 h(
                   'td',
                   { className: 'text-right num text-muted' },
-                  `${formatNumber(row.totalVolume, row.totalVolume % 1 === 0 ? 0 : 1)} (${volShare.toFixed(0)}%)`,
+                  `${fmtVolume(row.totalVolume)} (${volShare.toFixed(0)}%)`,
                 ),
               );
             }),
@@ -1239,8 +1324,9 @@ function renderDimensionBreakdown(
     const fmtVal = (v: number) => {
       if (activeQuickMetric === 'netPnl') return fmtMoney(v, { compact: true, signed: true });
       if (activeQuickMetric === 'winRate') return `${v.toFixed(1)}%`;
-      if (activeQuickMetric === 'profitFactor') return v.toFixed(2);
-      if (activeQuickMetric === 'avgR') return `${v >= 0 ? '+' : ''}${v.toFixed(2)}R`;
+      if (activeQuickMetric === 'profitFactor') return formatProfitFactor(v);
+      if (activeQuickMetric === 'avgR') return formatR(v, 2, true);
+      if (activeQuickMetric === 'totalVolume') return fmtVolume(v);
       return String(Math.round(v));
     };
 
@@ -1256,14 +1342,14 @@ function renderDimensionBreakdown(
             tooltipLines: [
               `Net P&L: ${fmtMoney(r.netPnl, { signed: true })}`,
               `Avg R: ${formatR(r.avgR, 2, true)} • Expectancy: ${fmtMoney(r.avgPnl, { signed: true })}`,
-              `Avg Hold: ${formatDuration(r.avgHoldMinutes)} • Vol: ${r.totalVolume}`,
+              `Avg Hold: ${formatDuration(r.avgHoldMinutes)} • Vol: ${fmtVolume(r.totalVolume)}`,
             ],
           })),
           {
             valueFormatter: (v) => fmtVal(v),
             maxItems: 18,
-            onItemClick: (item) => {
-              const target = chartRows.find((r) => r.label === item.label);
+            onItemClick: (_item, idx) => {
+              const target = chartRows[idx];
               if (target) {
                 openTradesDrilldownModal(`${meta.label}: ${target.label}`, 'Bucket drill-down', getBucketTrades(trades, dim, target.key));
               }
@@ -1316,11 +1402,15 @@ function renderDimensionBreakdown(
   return container;
 }
 
-function buildMistakeBanner(rows: ReportRow[]): HTMLElement {
+function buildMistakeBanner(rows: ReportRow[], trades: Trade[]): HTMLElement {
   const cleanRow = rows.find((r) => r.key === '__clean__');
   const mistakeRows = rows.filter((r) => r.key !== '__clean__');
-  const totalMistakeDrag = mistakeRows.reduce((acc, r) => acc + Math.min(0, r.netPnl), 0);
-  const costliest = [...mistakeRows].sort((a, b) => a.netPnl - b.netPnl)[0];
+  const totalMistakeDrag = trades
+    .filter((t) => t.mistakes.length > 0 && t.netPnl < 0)
+    .reduce((acc, t) => acc + t.netPnl, 0);
+  const costliest = [...mistakeRows]
+    .filter((r) => r.netPnl < 0)
+    .sort((a, b) => a.netPnl - b.netPnl)[0];
   return h(
     'div',
     { className: 'tz-alert tz-alert-warn', style: { alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' } },
@@ -1335,8 +1425,10 @@ function buildMistakeBanner(rows: ReportRow[]): HTMLElement {
           'div',
           { className: 'font-semibold text-sm' },
           costliest
-            ? `Costliest Mistake: ${costliest.label} (${fmtMoney(costliest.netPnl, { signed: true })} across ${costliest.trades} trades)`
-            : 'Zero mistake tags logged in the current filter scope!',
+            ? `Costliest Mistake: ${costliest.label} (${fmtMoney(costliest.netPnl, { signed: true })} across ${costliest.trades} ${costliest.trades === 1 ? 'trade' : 'trades'})`
+            : mistakeRows.length === 0
+              ? 'Zero mistake tags logged in the current filter scope!'
+              : 'No net-losing mistake tags in the current filter scope',
         ),
         h(
           'div',
@@ -1394,10 +1486,34 @@ function renderDrawdownSection(trades: Trade[]): HTMLElement {
     h(
       'div',
       { className: 'dashboard-kpi-grid' },
-      kpiCard('Max Drawdown', fmtMoney(-m.maxDrawdown, { signed: true }), `${formatPercent(m.maxDrawdownPct, 2)} from equity peak`, 'trending-down', 'text-loss'),
-      kpiCard('Current Drawdown', fmtMoney(-m.currentDrawdown, { signed: true }), m.currentDrawdown === 0 ? 'At equity high-water mark!' : `${formatPercent(m.currentDrawdownPct, 2)} below peak`, 'shield', m.currentDrawdown === 0 ? 'text-profit' : 'text-warn'),
-      kpiCard('Recovery Factor', `${m.recoveryFactor.toFixed(2)}x`, 'Net Profit / |Max Drawdown|', 'refresh-cw', m.recoveryFactor >= 2 ? 'text-profit' : 'text-primary'),
-      kpiCard('Avg Drawdown Day', fmtMoney(-avgDd, { signed: true }), `${ddDays.length} of ${daily.length} days underwater`, 'activity', 'text-muted'),
+      kpiCard(
+        'Max Drawdown (Trade-by-Trade)',
+        fmtMoney(-m.maxDrawdown, { signed: true }),
+        `${formatPercent(m.maxDrawdownPct, 2)} peak-to-trough • Daily close max: ${fmtMoney(-(worstDdDay?.drawdown ?? 0), { signed: true })}`,
+        'trending-down',
+        'text-loss',
+      ),
+      kpiCard(
+        'Current Drawdown',
+        fmtMoney(-m.currentDrawdown, { signed: true }),
+        m.currentDrawdown === 0 ? 'At high-water mark (trade-by-trade)' : `${formatPercent(m.currentDrawdownPct, 2)} below peak (trade-by-trade)`,
+        'shield',
+        m.currentDrawdown === 0 ? 'text-profit' : 'text-warn',
+      ),
+      kpiCard(
+        'Recovery Factor',
+        `${m.recoveryFactor.toFixed(2)}x`,
+        'Net Profit / |Trade-by-Trade Max DD|',
+        'refresh-cw',
+        m.recoveryFactor >= 2 ? 'text-profit' : 'text-primary',
+      ),
+      kpiCard(
+        'Avg Drawdown Day',
+        fmtMoney(-avgDd, { signed: true }),
+        `${ddDays.length} of ${daily.length} days underwater (daily close)`,
+        'activity',
+        'text-muted',
+      ),
     ),
     h(
       'div',
@@ -1409,7 +1525,7 @@ function renderDrawdownSection(trades: Trade[]): HTMLElement {
           'div',
           null,
           h('div', { className: 'tz-card-title' }, 'Daily Underwater Drawdown Curve'),
-          h('div', { className: 'tz-card-subtitle' }, worstDdDay ? `Deepest trough: ${formatDate(worstDdDay.date, 'medium')} (${fmtMoney(-worstDdDay.drawdown, { signed: true })} / -${worstDdDay.drawdownPct.toFixed(2)}%)` : 'No drawdown recorded'),
+          h('div', { className: 'tz-card-subtitle' }, worstDdDay ? `Deepest daily-close trough: ${formatDate(worstDdDay.date, 'medium')} (${fmtMoney(-worstDdDay.drawdown, { signed: true })} / -${worstDdDay.drawdownPct.toFixed(2)}%)` : 'No daily-close drawdown recorded'),
         ),
         h('span', { className: 'tz-badge tz-badge-loss' }, 'Daily Close Basis'),
       ),
@@ -1480,17 +1596,25 @@ function renderMaeMfeSection(trades: Trade[], rerender: () => void): HTMLElement
 
   const scatterPoints: ScatterPoint[] = [];
   const tradeRefIds: string[] = [];
+  let omittedNoRisk = 0;
+  let plottedWins = 0;
+  let plottedLosses = 0;
 
   for (const t of trades) {
-    const risk = t.initialRisk > 0 ? t.initialRisk : 1;
-    const xVal = maeMode === 'r' ? Math.abs(t.mae) / risk : Math.abs(t.mae);
-    const yVal = maeMode === 'r' ? t.mfe / risk : t.mfe;
+    if (maeMode === 'r' && !(t.initialRisk > 0)) {
+      omittedNoRisk += 1;
+      continue;
+    }
+    const xVal = maeMode === 'r' ? Math.abs(t.mae) / t.initialRisk : Math.abs(t.mae);
+    const yVal = maeMode === 'r' ? t.mfe / t.initialRisk : t.mfe;
     const color =
       t.status === 'Win'
         ? '#10b981'
         : t.status === 'Loss'
           ? '#ef4444'
           : '#9ca3af';
+    if (t.status === 'Win') plottedWins += 1;
+    else if (t.status === 'Loss') plottedLosses += 1;
     scatterPoints.push({
       x: Number(xVal.toFixed(2)),
       y: Number(yVal.toFixed(2)),
@@ -1506,6 +1630,11 @@ function renderMaeMfeSection(trades: Trade[], rerender: () => void): HTMLElement
     });
     tradeRefIds.push(t.id);
   }
+
+  const scatterSubtitle =
+    maeMode === 'r' && omittedNoRisk > 0
+      ? `Top-left cluster = sniper entries with high reward and minimal heat. ${omittedNoRisk} trade${omittedNoRisk === 1 ? '' : 's'} without initial risk omitted in R-Multiple mode. Click any dot to open Trade Detail.`
+      : 'Top-left cluster = sniper entries with high reward and minimal heat. Click any dot to open Trade Detail.';
 
   const section = h(
     'div',
@@ -1528,7 +1657,7 @@ function renderMaeMfeSection(trades: Trade[], rerender: () => void): HTMLElement
           'div',
           null,
           h('div', { className: 'tz-card-title' }, 'MAE vs MFE Excursion Scatter (Winners vs Losers)'),
-          h('div', { className: 'tz-card-subtitle' }, 'Top-left cluster = sniper entries with high reward and minimal heat. Click any dot to open Trade Detail.'),
+          h('div', { className: 'tz-card-subtitle' }, scatterSubtitle),
         ),
         h(
           'div',
@@ -1537,9 +1666,9 @@ function renderMaeMfeSection(trades: Trade[], rerender: () => void): HTMLElement
             'div',
             { className: 'flex items-center gap-2 text-xs text-muted' },
             h('span', { style: { width: '9px', height: '9px', borderRadius: '9999px', background: '#10b981', display: 'inline-block' } }),
-            `Wins (${wins.length})`,
+            `Wins (${plottedWins})`,
             h('span', { style: { width: '9px', height: '9px', borderRadius: '9999px', background: '#ef4444', display: 'inline-block', marginLeft: '6px' } }),
-            `Losses (${losses.length})`,
+            `Losses (${plottedLosses})`,
           ),
           h(
             'div',
@@ -1608,14 +1737,58 @@ function renderWinsVsLossesSection(trades: Trade[]): HTMLElement {
     },
   ];
 
+  const payoffText =
+    c.losses.count === 0
+      ? c.wins.count > 0 && c.wins.avgPnl > 0
+        ? '∞'
+        : '—'
+      : `${c.payoffRatio.toFixed(2)}x`;
+  const payoffMeta =
+    c.losses.count === 0
+      ? c.wins.count > 0
+        ? 'No losing trades in active filter'
+        : 'No closed trades'
+      : 'Higher than 1.5x fuels strong expectancy';
+  const payoffTone =
+    c.losses.count === 0
+      ? c.wins.count > 0
+        ? 'text-profit'
+        : 'text-muted'
+      : c.payoffRatio >= 1.5
+        ? 'text-profit'
+        : 'text-warn';
+
+  const holdRatioText =
+    c.losses.count === 0
+      ? c.wins.count > 0 && c.wins.avgHoldMinutes > 0
+        ? '∞'
+        : '—'
+      : `${Number.isFinite(c.holdTimeRatio) ? c.holdTimeRatio.toFixed(2) : '∞'}x`;
+  const holdRatioMeta =
+    c.losses.count === 0
+      ? c.wins.count > 0
+        ? 'No losing trades in active filter'
+        : 'No closed trades'
+      : c.holdTimeRatio >= 1
+        ? 'Holding winners longer than losers ✓'
+        : 'Cutting winners earlier than losers';
+  const holdRatioTone =
+    c.losses.count === 0
+      ? c.wins.count > 0
+        ? 'text-profit'
+        : 'text-muted'
+      : c.holdTimeRatio >= 1
+        ? 'text-profit'
+        : 'text-loss';
+
   const section = h(
     'div',
     { className: 'flex-col gap-4 animate-fade-in' },
     h(
       'div',
       { className: 'dashboard-kpi-grid' },
-      kpiCard('Payoff Ratio (Avg W/L)', `${c.payoffRatio.toFixed(2)}x`, 'Higher than 1.5x fuels strong expectancy', 'trending-up', c.payoffRatio >= 1.5 ? 'text-profit' : 'text-warn'),
-      kpiCard('Hold Time Ratio', `${c.holdTimeRatio.toFixed(2)}x`, c.holdTimeRatio >= 1 ? 'Holding winners longer than losers ✓' : 'Cutting winners earlier than losers', 'clock', c.holdTimeRatio >= 1 ? 'text-profit' : 'text-loss'),
+      kpiCard('Payoff Ratio (Avg W/L)', payoffText, payoffMeta, 'trending-up', payoffTone),
+      kpiCard('Hold Time Ratio', holdRatioText, holdRatioMeta, 'clock', holdRatioTone),
       kpiCard('MFE Capture % (Wins)', formatPercent(c.riskRewardCapturePct, 1), 'Share of max favorable move captured', 'target', 'text-brand'),
       kpiCard('Total Win / Loss Split', `${c.wins.count} / ${c.losses.count}`, `${c.breakevens.count} breakeven trades excluded from streaks`, 'bar-chart-3', 'text-primary'),
     ),
@@ -2106,23 +2279,44 @@ function renderCrossAnalysisSection(trades: Trade[], rerender: () => void): HTML
                       has ? `${formatCell(tot!.value, crossMetric)} (${tot!.trades})` : '—',
                     );
                   }),
-                  h(
-                    'td',
-                    {
-                      className: 'text-center num font-bold text-primary nowrap',
-                      style: {
-                        position: 'sticky',
-                        right: '0',
-                        zIndex: '2',
-                        background: 'var(--bg-subtle)',
-                        borderLeft: '1px solid var(--border)',
-                        boxShadow: '-2px 0 6px rgba(0, 0, 0, 0.05)',
-                        padding: '8px 8px',
-                        fontSize: '11.5px',
+                  (() => {
+                    const grandVal = getCrossGrandTotalValue(trades, crossMetric);
+                    const has = trades.length > 0;
+                    const color =
+                      has && (crossMetric === 'netPnl' || crossMetric === 'avgR')
+                        ? (grandVal >= 0 ? 'var(--profit-strong)' : 'var(--loss-strong)')
+                        : 'var(--text-primary)';
+                    const metricLabelMap: Record<CrossTabMetric, string> = {
+                      netPnl: 'Net P&L',
+                      winRate: 'Win %',
+                      trades: 'Trade Count',
+                      profitFactor: 'Profit Factor',
+                      avgR: 'Avg R',
+                    };
+                    return h(
+                      'td',
+                      {
+                        className: 'text-center num font-bold nowrap',
+                        title: `Overall ${metricLabelMap[crossMetric]} across ${trades.length} unique closed ${trades.length === 1 ? 'trade' : 'trades'}`,
+                        style: {
+                          position: 'sticky',
+                          right: '0',
+                          zIndex: '2',
+                          background: 'var(--bg-subtle)',
+                          borderLeft: '1px solid var(--border)',
+                          boxShadow: '-2px 0 6px rgba(0, 0, 0, 0.05)',
+                          padding: '8px 8px',
+                          fontSize: '11.5px',
+                          color,
+                        },
                       },
-                    },
-                    `${trades.length} total`,
-                  ),
+                      has
+                        ? crossMetric === 'trades'
+                          ? `${trades.length} total`
+                          : `${formatCell(grandVal, crossMetric)} (${trades.length})`
+                        : '—',
+                    );
+                  })(),
                 ),
               ),
             ),
@@ -2154,7 +2348,7 @@ export function renderReportsPage(container: HTMLElement): () => void {
 
   const render = () => {
     destroyCharts();
-    const trades = getFilteredTrades(false);
+    const trades = getFilteredTrades(false).filter((t) => t.status !== 'Open');
     const activeCatMeta = CATEGORIES.find((c) => c.id === activeCategory) ?? CATEGORIES[0];
     const activeSubId = getActiveSubView();
 

@@ -133,7 +133,7 @@ export interface TradingAccount {
   type: AccountType;
   balance: number;
   initialBalance: number;
-  currency: CurrencyCode;
+  currency: CurrencyCode | (string & {});
   archived: boolean;
   propFirm?: PropFirmName;
   color: string;
@@ -314,6 +314,7 @@ export interface AIAgent {
   triggersCount: number;
   lastTriggered?: string;
   alerts: AIAgentAlert[];
+  isCustom?: boolean;
 }
 
 export interface SpaceRoom {
@@ -497,14 +498,17 @@ export interface BacktestDrawing {
 
 export interface BacktestTrade {
   id: string;
+  symbol?: string;
   side: TradeSide;
   entryTime: number;
   exitTime?: number;
   entryPrice: number;
   exitPrice?: number;
   stopLoss?: number;
+  initialStopLoss?: number;
   takeProfit?: number;
   quantity: number;
+  initialRisk?: number;
   pnl: number;
   realizedR: number;
   status: 'Open' | 'Closed';
@@ -522,6 +526,7 @@ export interface BacktestSession {
   initialBalance: number;
   currentBalance: number;
   currentBarIndex: number;
+  barCount?: number;
   speed: number;
   trades: BacktestTrade[];
   indicators: BacktestIndicatorConfig[];
@@ -1102,19 +1107,22 @@ export interface MT5Connection {
   server?: string;
   login?: string;
   currency?: string;
-  keyPreview: string;
-  syncStatus: 'connected' | 'waiting' | 'idle' | 'error';
-  lastSyncAt?: string;
-  lastHeartbeatAt?: string;
+  keyPreview?: string;
+  apiKeyPreview?: string;
+  syncStatus: 'connected' | 'waiting' | 'idle' | 'error' | (string & {});
+  liveState?: 'connected' | 'waiting' | 'idle' | 'error' | (string & {});
+  lastSyncAt?: string | null;
+  lastHeartbeatAt?: string | null;
   lastError?: string | null;
   syncedTrades: number;
   openPositions: number;
   balance?: number;
   equity?: number;
-  leverage?: number;
-  tradeMode?: string;
+  leverage?: number | null;
+  tradeMode?: string | null;
   source?: string;
   createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface MT5ImportSummary {

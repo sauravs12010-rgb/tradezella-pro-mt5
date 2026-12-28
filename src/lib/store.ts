@@ -74,6 +74,7 @@ export interface MT5ConnectionSummary {
   login: string;
   currency: string;
   apiKeyPreview: string;
+  keyPreview?: string;
   syncStatus: string;
   liveState: 'connected' | 'waiting' | 'idle' | 'error';
   lastSyncAt: string | null;
@@ -91,6 +92,8 @@ export interface MT5ConnectionSummary {
 }
 
 const STORAGE_KEY = 'tradezella_pro_state_v1';
+const QUOTA_TOAST_INTERVAL_MS = 30000;
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const VALID_ROUTES = new Set<RouteId>([
   'home',
@@ -116,7 +119,13 @@ const VALID_ROUTES = new Set<RouteId>([
 let appState: AppState = createSeedState();
 let lastNonPrivacyMode: DashboardViewMode = 'dollars';
 let initialized = false;
-let suppressHashChange = false;
+let expectedHash: string | null = null;
+let stateRev = 0;
+let mt5ConnectionsVersion = 0;
+let pullSeq = 0;
+let mutationSeq = 0;
+let lastSavedMutationSeq = 0;
+let lastQuotaToastAt = 0;
 let mt5SyncSeq = 0;
 let mt5Connections: MT5ConnectionSummary[] = [];
 let mt5EventSource: EventSource | null = null;
@@ -142,69 +151,154 @@ const syncListeners = new Set<(status: SyncStatus) => void>();
 let importModalOpener: ((tab?: ModalImportTab) => void) | null = null;
 let shareTradeModalOpener: ((trade: Trade) => void) | null = null;
 
+function sanitizePlainValue<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizePlainValue(item)) as unknown as T;
+  }
+  if (!value || typeof value !== 'object') {
+    return value;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    if (DANGEROUS_KEYS.has(key)) continue;
+    clean[key] = sanitizePlainValue((value as Record<string, unknown>)[key]);
+  }
+  return clean as T;
+}
+
+function sanitizeObjectArray<T>(input: unknown, fallback: T[], requireNonEmpty = false): T[] {
+  if (!Array.isArray(input)) return fallback;
+  const filtered = input.filter(
+    (x): x is T => Boolean(x) && typeof x === 'object' && !Array.isArray(x)
+  );
+  if (requireNonEmpty && filtered.length === 0) return fallback;
+  if (input.length > 0 && filtered.length === 0) return fallback;
+  return filtered;
+}
+
+function sanitizeDashboardTemplates(
+  input: unknown,
+  fallback: AppState['dashboardTemplates']
+): AppState['dashboardTemplates'] {
+  if (!Array.isArray(input)) return fallback;
+  const valid = input
+    .filter((tpl): tpl is AppState['dashboardTemplates'][number] => {
+      if (!tpl || typeof tpl !== 'object' || Array.isArray(tpl)) return false;
+      const t = tpl as Record<string, unknown>;
+      if (typeof t.name !== 'string' || !t.name.trim()) return false;
+      if (!Array.isArray(t.widgets)) return false;
+      return true;
+    })
+    .map((tpl) => ({
+      ...tpl,
+      id:
+        typeof tpl.id === 'string' && tpl.id.trim()
+          ? tpl.id
+          : `tpl_${Math.random().toString(36).slice(2, 9)}`,
+      name: tpl.name.trim(),
+      widgets: tpl.widgets.filter(
+        (w): w is AppState['dashboardTemplates'][number]['widgets'][number] =>
+          Boolean(w) && typeof w === 'object' && !Array.isArray(w)
+      ),
+    }));
+  return valid.length > 0 ? valid : fallback;
+}
+
+function cloneStringArray<T extends string>(arr: unknown): T[] {
+  return Array.isArray(arr) ? arr.filter((x): x is T => typeof x === 'string') : [];
+}
+
 function cloneFilters(f?: Partial<FilterState>): FilterState {
+  const safe = f && typeof f === 'object' && !Array.isArray(f) ? f : {};
   return {
-    dateRangePreset: f?.dateRangePreset ?? INITIAL_FILTERS.dateRangePreset,
-    startDate: f?.startDate,
-    endDate: f?.endDate,
-    accountIds: Array.isArray(f?.accountIds) ? [...f.accountIds] : [],
-    assetClasses: Array.isArray(f?.assetClasses) ? [...f.assetClasses] : [],
-    sides: Array.isArray(f?.sides) ? [...f.sides] : [],
-    statuses: Array.isArray(f?.statuses) ? [...f.statuses] : [],
-    playbookIds: Array.isArray(f?.playbookIds) ? [...f.playbookIds] : [],
-    mistakes: Array.isArray(f?.mistakes) ? [...f.mistakes] : [],
-    tags: Array.isArray(f?.tags) ? [...f.tags] : [],
-    search: typeof f?.search === 'string' ? f.search : '',
-    includeBacktest: Boolean(f?.includeBacktest),
-    minRating: f?.minRating,
+    dateRangePreset: safe.dateRangePreset ?? INITIAL_FILTERS.dateRangePreset,
+    startDate: typeof safe.startDate === 'string' ? safe.startDate : undefined,
+    endDate: typeof safe.endDate === 'string' ? safe.endDate : undefined,
+    accountIds: cloneStringArray(safe.accountIds),
+    assetClasses: cloneStringArray(safe.assetClasses),
+    sides: cloneStringArray(safe.sides),
+    statuses: cloneStringArray(safe.statuses),
+    playbookIds: cloneStringArray(safe.playbookIds),
+    mistakes: cloneStringArray(safe.mistakes),
+    tags: cloneStringArray(safe.tags),
+    search: typeof safe.search === 'string' ? safe.search : '',
+    includeBacktest: Boolean(safe.includeBacktest),
+    minRating: typeof safe.minRating === 'number' && Number.isFinite(safe.minRating) ? safe.minRating : undefined,
   };
 }
 
-function normalizeState(candidate: Partial<AppState> | null | undefined): AppState {
+export function normalizeState(candidate: Partial<AppState> | null | undefined): AppState {
   const seed = createSeedState();
-  if (!candidate || typeof candidate !== 'object' || !Array.isArray(candidate.trades)) {
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate) || !Array.isArray(candidate.trades)) {
     return seed;
   }
+
+  const safe = sanitizePlainValue(candidate);
+  const rawSettings =
+    safe.settings && typeof safe.settings === 'object' && !Array.isArray(safe.settings)
+      ? safe.settings
+      : {};
+  const rawProfile =
+    safe.userProfile && typeof safe.userProfile === 'object' && !Array.isArray(safe.userProfile)
+      ? safe.userProfile
+      : {};
+  const rawSidebarOrder = Array.isArray(rawSettings.sidebarOrder)
+    ? rawSettings.sidebarOrder.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : [];
+
   const mergedSettings = {
     ...DEFAULT_SETTINGS,
-    ...(candidate.settings || {}),
+    ...rawSettings,
     sidebarOrder:
-      Array.isArray(candidate.settings?.sidebarOrder) && candidate.settings.sidebarOrder.length > 0
-        ? candidate.settings.sidebarOrder
-        : [...DEFAULT_SETTINGS.sidebarOrder],
+      rawSidebarOrder.length > 0 ? rawSidebarOrder : [...DEFAULT_SETTINGS.sidebarOrder],
   };
+
+  const dashboardTemplates = sanitizeDashboardTemplates(
+    safe.dashboardTemplates,
+    seed.dashboardTemplates
+  );
+  const validActiveTemplateId =
+    typeof safe.activeTemplateId === 'string' &&
+    dashboardTemplates.some((t) => t.id === safe.activeTemplateId)
+      ? safe.activeTemplateId
+      : dashboardTemplates[0]?.id ?? seed.activeTemplateId;
+
   return {
     ...seed,
-    ...candidate,
-    version: typeof candidate.version === 'number' ? candidate.version : seed.version,
-    lastUpdatedAt: candidate.lastUpdatedAt || new Date().toISOString(),
-    userProfile: { ...seed.userProfile, ...(candidate.userProfile || {}) },
-    trades: candidate.trades,
-    accounts: Array.isArray(candidate.accounts) ? candidate.accounts : seed.accounts,
-    journalEntries: Array.isArray(candidate.journalEntries) ? candidate.journalEntries : seed.journalEntries,
-    playbooks: Array.isArray(candidate.playbooks) ? candidate.playbooks : seed.playbooks,
-    notebookFolders: Array.isArray(candidate.notebookFolders) ? candidate.notebookFolders : seed.notebookFolders,
-    notebookNotes: Array.isArray(candidate.notebookNotes) ? candidate.notebookNotes : seed.notebookNotes,
-    notebookTemplates: Array.isArray(candidate.notebookTemplates) ? candidate.notebookTemplates : seed.notebookTemplates,
-    propAccounts: Array.isArray(candidate.propAccounts) ? candidate.propAccounts : seed.propAccounts,
-    aiAgents: Array.isArray(candidate.aiAgents) ? candidate.aiAgents : seed.aiAgents,
-    spaceRooms: Array.isArray(candidate.spaceRooms) ? candidate.spaceRooms : seed.spaceRooms,
-    spacePosts: Array.isArray(candidate.spacePosts) ? candidate.spacePosts : seed.spacePosts,
-    leaderboard: Array.isArray(candidate.leaderboard) ? candidate.leaderboard : seed.leaderboard,
-    mentorFeedback: Array.isArray(candidate.mentorFeedback) ? candidate.mentorFeedback : seed.mentorFeedback,
-    backtestSessions: Array.isArray(candidate.backtestSessions) ? candidate.backtestSessions : seed.backtestSessions,
-    economicEvents: Array.isArray(candidate.economicEvents) ? candidate.economicEvents : seed.economicEvents,
-    brokers: Array.isArray(candidate.brokers) && candidate.brokers.length > 0 ? candidate.brokers : seed.brokers,
-    dashboardTemplates:
-      Array.isArray(candidate.dashboardTemplates) && candidate.dashboardTemplates.length > 0
-        ? candidate.dashboardTemplates
-        : seed.dashboardTemplates,
-    activeTemplateId: candidate.activeTemplateId || seed.activeTemplateId,
-    filters: cloneFilters(candidate.filters),
+    ...safe,
+    version:
+      typeof safe.version === 'number' && Number.isFinite(safe.version)
+        ? safe.version
+        : seed.version,
+    lastUpdatedAt:
+      typeof safe.lastUpdatedAt === 'string' && safe.lastUpdatedAt
+        ? safe.lastUpdatedAt
+        : new Date().toISOString(),
+    userProfile: { ...seed.userProfile, ...rawProfile },
+    trades: sanitizeObjectArray<Trade>(safe.trades, []),
+    accounts: sanitizeObjectArray(safe.accounts, seed.accounts),
+    journalEntries: sanitizeObjectArray(safe.journalEntries, seed.journalEntries),
+    playbooks: sanitizeObjectArray(safe.playbooks, seed.playbooks),
+    notebookFolders: sanitizeObjectArray(safe.notebookFolders, seed.notebookFolders),
+    notebookNotes: sanitizeObjectArray(safe.notebookNotes, seed.notebookNotes),
+    notebookTemplates: sanitizeObjectArray(safe.notebookTemplates, seed.notebookTemplates),
+    propAccounts: sanitizeObjectArray(safe.propAccounts, seed.propAccounts),
+    aiAgents: sanitizeObjectArray(safe.aiAgents, seed.aiAgents),
+    spaceRooms: sanitizeObjectArray(safe.spaceRooms, seed.spaceRooms),
+    spacePosts: sanitizeObjectArray(safe.spacePosts, seed.spacePosts),
+    leaderboard: sanitizeObjectArray(safe.leaderboard, seed.leaderboard),
+    mentorFeedback: sanitizeObjectArray(safe.mentorFeedback, seed.mentorFeedback),
+    backtestSessions: sanitizeObjectArray(safe.backtestSessions, seed.backtestSessions),
+    economicEvents: sanitizeObjectArray(safe.economicEvents, seed.economicEvents),
+    brokers: sanitizeObjectArray(safe.brokers, seed.brokers, true),
+    dashboardTemplates,
+    activeTemplateId: validActiveTemplateId,
+    filters: cloneFilters(safe.filters),
     settings: mergedSettings,
-    customTagCategories: Array.isArray(candidate.customTagCategories)
-      ? candidate.customTagCategories
-      : seed.customTagCategories,
+    customTagCategories: sanitizeObjectArray(
+      safe.customTagCategories,
+      seed.customTagCategories
+    ),
   };
 }
 
@@ -222,20 +316,48 @@ function setSyncStatus(status: SyncStatus): void {
 function saveLocal(): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
-  } catch {
-    // Ignore storage quota or private-browsing errors
+  } catch (err) {
+    const isQuota =
+      err instanceof DOMException &&
+      (err.name === 'QuotaExceededError' ||
+        err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+        err.code === 22 ||
+        err.code === 1014);
+    if (isQuota) {
+      const now = Date.now();
+      if (now - lastQuotaToastAt > QUOTA_TOAST_INTERVAL_MS) {
+        lastQuotaToastAt = now;
+        toast(
+          'Local browser storage is full — changes are still syncing to the server if online.',
+          'warning',
+          5000
+        );
+      }
+    }
   }
 }
 
 async function pullStateFromServer(silent = true): Promise<boolean> {
+  const seq = ++pullSeq;
   try {
     const res = await fetch('/api/state', { headers: { Accept: 'application/json' } });
+    if (seq !== pullSeq) return false;
+
+    if (res.status === 204) {
+      setSyncStatus('idle');
+      return false;
+    }
+
     if (res.status === 200) {
       const json = (await res.json()) as Partial<AppState> & { mt5SyncSeq?: number };
+      if (seq !== pullSeq) return false;
+      syncServerDebounced.cancel();
       if (typeof json.mt5SyncSeq === 'number') {
-        mt5SyncSeq = json.mt5SyncSeq;
+        mt5SyncSeq = Math.max(mt5SyncSeq, json.mt5SyncSeq);
       }
       appState = normalizeState(json);
+      stateRev += 1;
+      lastSavedMutationSeq = mutationSeq;
       saveLocal();
       applyThemeDom();
       ensureDefaultSelections();
@@ -243,8 +365,15 @@ async function pullStateFromServer(silent = true): Promise<boolean> {
       if (!silent) notify();
       return true;
     }
+
+    if (res.status >= 400) {
+      setSyncStatus('offline');
+      return false;
+    }
   } catch {
-    setSyncStatus('offline');
+    if (seq === pullSeq) {
+      setSyncStatus('offline');
+    }
   }
   return false;
 }
@@ -264,6 +393,7 @@ export async function refreshMT5Connections(): Promise<MT5ConnectionSummary[]> {
       : Array.isArray(data?.connections)
         ? data.connections
         : [];
+    mt5ConnectionsVersion += 1;
     notify();
   } catch {
     // Offline or server not running
@@ -315,6 +445,7 @@ function connectMT5EventStream(): void {
 }
 
 const syncServerDebounced = debounce(async () => {
+  const targetMutationSeq = mutationSeq;
   setSyncStatus('saving');
   try {
     const payload = { ...appState, mt5SyncSeq };
@@ -333,12 +464,19 @@ const syncServerDebounced = debounce(async () => {
       if (typeof data.mt5SyncSeq === 'number') {
         mt5SyncSeq = Math.max(mt5SyncSeq, data.mt5SyncSeq);
       }
-      setSyncStatus('saved');
-    } else {
+      if (targetMutationSeq > lastSavedMutationSeq) {
+        lastSavedMutationSeq = targetMutationSeq;
+      }
+      if (mutationSeq === targetMutationSeq) {
+        setSyncStatus('saved');
+      }
+    } else if (mutationSeq === targetMutationSeq) {
       setSyncStatus('offline');
     }
   } catch {
-    setSyncStatus('offline');
+    if (mutationSeq === targetMutationSeq) {
+      setSyncStatus('offline');
+    }
   }
 }, 650);
 
@@ -382,19 +520,34 @@ function parseHash(): { route: RouteId; params: RouteParams } | null {
 }
 
 function ensureDefaultSelections(): void {
-  if (!uiState.selectedTradeId && appState.trades.length > 0) {
+  const tradeExists =
+    uiState.selectedTradeId !== null &&
+    appState.trades.some((t) => t.id === uiState.selectedTradeId);
+  if (!tradeExists) {
     const firstClosed = appState.trades.find((t) => t.status !== 'Open') || appState.trades[0];
-    uiState.selectedTradeId = firstClosed.id;
+    uiState.selectedTradeId = firstClosed ? firstClosed.id : null;
   }
-  if (!uiState.selectedReplayTradeId && appState.trades.length > 0) {
+
+  const replayExists =
+    uiState.selectedReplayTradeId !== null &&
+    appState.trades.some((t) => t.id === uiState.selectedReplayTradeId);
+  if (!replayExists) {
     const firstClosed = appState.trades.find((t) => t.status !== 'Open') || appState.trades[0];
-    uiState.selectedReplayTradeId = firstClosed.id;
+    uiState.selectedReplayTradeId = firstClosed ? firstClosed.id : null;
   }
-  if (!uiState.selectedPlaybookId && appState.playbooks.length > 0) {
-    uiState.selectedPlaybookId = appState.playbooks[0].id;
+
+  const playbookExists =
+    uiState.selectedPlaybookId !== null &&
+    appState.playbooks.some((p) => p.id === uiState.selectedPlaybookId);
+  if (!playbookExists) {
+    uiState.selectedPlaybookId = appState.playbooks[0]?.id ?? null;
   }
-  if (!uiState.activeNotebookId && appState.notebookNotes.length > 0) {
-    uiState.activeNotebookId = appState.notebookNotes[0].id;
+
+  const noteExists =
+    uiState.activeNotebookId !== null &&
+    appState.notebookNotes.some((n) => n.id === uiState.activeNotebookId);
+  if (!noteExists) {
+    uiState.activeNotebookId = appState.notebookNotes[0]?.id ?? null;
   }
 }
 
@@ -422,7 +575,9 @@ export async function initStore(): Promise<void> {
   if (!loadedFromServer && !loadedFromLocal) {
     appState = createSeedState();
     saveLocal();
-    syncServerDebounced();
+    if (uiState.syncStatus !== 'offline') {
+      syncServerDebounced();
+    }
   } else if (loadedFromLocal && !loadedFromServer && uiState.syncStatus !== 'offline') {
     syncServerDebounced();
   }
@@ -452,15 +607,28 @@ export async function initStore(): Promise<void> {
       activeSettingsTab: parsed.params.settingsTab ?? uiState.activeSettingsTab,
     };
   } else {
-    suppressHashChange = true;
-    window.history.replaceState(null, '', buildHash('dashboard'));
-    suppressHashChange = false;
+    expectedHash = buildHash('dashboard');
+    window.history.replaceState(null, '', expectedHash);
+    expectedHash = null;
   }
 
   window.addEventListener('hashchange', () => {
-    if (suppressHashChange) return;
+    if (expectedHash !== null && window.location.hash === expectedHash) {
+      expectedHash = null;
+      return;
+    }
+    expectedHash = null;
+
     const next = parseHash();
-    if (!next) return;
+    if (!next) {
+      uiState = {
+        ...uiState,
+        route: 'dashboard',
+        mobileMenuOpen: false,
+      };
+      notify();
+      return;
+    }
     uiState = {
       ...uiState,
       route: next.route,
@@ -489,6 +657,14 @@ export function getSyncStatus(): SyncStatus {
   return uiState.syncStatus;
 }
 
+export function getStateRev(): number {
+  return stateRev;
+}
+
+export function getMT5ConnectionsVersion(): number {
+  return mt5ConnectionsVersion;
+}
+
 export function subscribe(fn: () => void): () => void {
   listeners.add(fn);
   return () => listeners.delete(fn);
@@ -501,6 +677,8 @@ export function subscribeSync(fn: (status: SyncStatus) => void): () => void {
 
 export function updateState(mutator: (s: AppState) => void, opts?: { skipNotify?: boolean }): void {
   mutator(appState);
+  stateRev += 1;
+  mutationSeq += 1;
   appState.lastUpdatedAt = new Date().toISOString();
   applyThemeDom();
   saveLocal();
@@ -580,11 +758,8 @@ export function setRoute(route: RouteId, params?: RouteParams): void {
   });
 
   if (window.location.hash !== targetHash) {
-    suppressHashChange = true;
+    expectedHash = targetHash;
     window.location.hash = targetHash;
-    setTimeout(() => {
-      suppressHashChange = false;
-    }, 0);
   }
 
   window.scrollTo({ top: 0 });
@@ -670,6 +845,12 @@ export function formatDisplayMetric(
         ? closed.reduce((acc, t) => acc + (t.initialRisk || 0), 0) / closed.length
         : 500;
     formatCtx.initialRisk = avgRisk > 0 ? avgRisk : 500;
+  } else if (
+    (effectiveMode === 'ticks' && !Number.isFinite(ctx?.trade?.ticks)) ||
+    (effectiveMode === 'pips' && !Number.isFinite(ctx?.trade?.pips)) ||
+    (effectiveMode === 'points' && !Number.isFinite(ctx?.trade?.points))
+  ) {
+    return formatMetric(value, 'dollars', formatCtx);
   }
 
   return formatMetric(value, effectiveMode, formatCtx);
@@ -750,7 +931,10 @@ export function deleteTrades(ids: string[]): void {
 }
 
 export function resetDemoData(): void {
+  syncServerDebounced.cancel();
   appState = createSeedState();
+  stateRev += 1;
+  mutationSeq += 1;
   lastNonPrivacyMode = appState.settings.defaultViewMode === 'privacy' ? 'dollars' : appState.settings.defaultViewMode;
   uiState = {
     ...uiState,
@@ -795,8 +979,9 @@ export async function clearDemoKeepReal(): Promise<boolean> {
       headers: { 'Content-Type': 'application/json' },
     });
     if (res.ok) {
-      await pullStateFromServer(true);
+      const pulled = await pullStateFromServer(true);
       await refreshMT5Connections();
+      if (!pulled) return false;
       notify();
       return true;
     }

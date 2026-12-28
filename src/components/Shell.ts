@@ -134,11 +134,26 @@ function routeActiveMatch(active: RouteId, item: RouteId): boolean {
   return false;
 }
 
+function toLocalIsoDate(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function getDefaultCustomRange(): { startDate: string; endDate: string } {
+  const end = new Date();
+  const start = new Date(end.getFullYear(), end.getMonth(), end.getDate() - 30);
+  return { startDate: toLocalIsoDate(start), endDate: toLocalIsoDate(end) };
+}
+
 function countActiveFilters(): number {
-  const f = getState().filters;
+  const state = getState();
+  const f = state.filters;
+  const existingAccountIds = new Set(state.accounts.map((a) => a.id));
   let n = 0;
   if (f.dateRangePreset !== 'all') n += 1;
-  if (f.accountIds.length > 0) n += 1;
+  if (f.accountIds.some((id) => existingAccountIds.has(id))) n += 1;
   if (f.assetClasses.length > 0) n += 1;
   if (f.sides.length > 0) n += 1;
   if (f.statuses.length > 0) n += 1;
@@ -147,6 +162,7 @@ function countActiveFilters(): number {
   if (f.tags.length > 0) n += 1;
   if (f.search.trim()) n += 1;
   if (f.includeBacktest) n += 1;
+  if (f.minRating !== undefined) n += 1;
   return n;
 }
 
@@ -158,6 +174,7 @@ export interface ShellHandle {
 
 export function mountShell(root: HTMLElement): ShellHandle {
   let openPopover: 'view' | 'bell' | 'profile' | 'accounts' | 'filters' | null = null;
+  let lastRoute: RouteId = getUI().route;
 
   root.innerHTML = '';
 
@@ -177,7 +194,13 @@ export function mountShell(root: HTMLElement): ShellHandle {
   const filterBarEl = h('div', { className: 'filter-bar' });
   const contentEl = h('main', { className: 'flex-1 flex-col min-w-0' });
 
-  // Search input kept alive across updates so typing never drops focus
+  const filterLeftGroup = h('div', { className: 'filter-bar-group' });
+  const filterDateSlot = h('div', { className: 'flex items-center gap-2' });
+  const filterAcctHost = h('div', { className: 'tz-dropdown', dataset: { popoverHost: 'true' } });
+  const filterPopoverHost = h('div', { className: 'tz-dropdown', dataset: { popoverHost: 'true' } });
+  const filterRightGroup = h('div', { className: 'filter-bar-group' });
+
+  // Search input kept stably mounted across updates so typing never drops focus
   const filterSearchInput = h('input', {
     type: 'text',
     className: 'tz-input tz-input-sm filter-search',
@@ -189,6 +212,21 @@ export function mountShell(root: HTMLElement): ShellHandle {
     updateFilters({ search: filterSearchInput.value });
   }, 220);
   filterSearchInput.addEventListener('input', onSearchDebounced);
+
+  const clearAllFilters = () => {
+    onSearchDebounced.cancel();
+    filterSearchInput.value = '';
+    resetFilters();
+  };
+
+  const searchWrap = h(
+    'div',
+    { className: 'tz-input-wrap' },
+    h('span', { className: 'tz-input-icon' }, icon('search', 13)),
+    filterSearchInput
+  );
+  filterLeftGroup.append(filterDateSlot, filterAcctHost, filterPopoverHost, searchWrap);
+  filterBarEl.append(filterLeftGroup, filterRightGroup);
 
   const aiFab = h(
     'button',
@@ -232,9 +270,15 @@ export function mountShell(root: HTMLElement): ShellHandle {
   document.addEventListener('click', onDocClick);
 
   const onDocKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape' && openPopover) {
+    if (e.key !== 'Escape') return;
+    if (document.querySelector('.tz-modal-backdrop, .tz-drawer-backdrop')) return;
+    if (openPopover) {
       openPopover = null;
       update();
+      return;
+    }
+    if (getUI().mobileMenuOpen) {
+      updateUI({ mobileMenuOpen: false });
     }
   };
   document.addEventListener('keydown', onDocKey);
@@ -336,9 +380,15 @@ export function mountShell(root: HTMLElement): ShellHandle {
     subnavEl.innerHTML = '';
 
     const orderMap = new Map<string, number>();
-    state.settings.sidebarOrder.forEach((key, idx) => orderMap.set(key, idx));
-    const sortFn = (a: NavItemDef, b: NavItemDef) =>
-      (orderMap.get(a.orderKey) ?? 99) - (orderMap.get(b.orderKey) ?? 99);
+    const rawOrder = Array.isArray(state.settings.sidebarOrder) ? state.settings.sidebarOrder : [];
+    rawOrder.forEach((key, idx) => orderMap.set(key, idx));
+    const navIdx = new Map<RouteId, number>();
+    NAV_ITEMS.forEach((item, idx) => navIdx.set(item.id, idx));
+    // Matches SettingsPage.ts SIDEBAR_SECTIONS / SIDEBAR_META keys and fallback rank
+    const sortFn = (a: NavItemDef, b: NavItemDef) => {
+      const diff = (orderMap.get(a.orderKey) ?? 999) - (orderMap.get(b.orderKey) ?? 999);
+      return diff !== 0 ? diff : (navIdx.get(a.id) ?? 999) - (navIdx.get(b.id) ?? 999);
+    };
 
     const trackingItems = NAV_ITEMS.filter((i) => i.group === 'home' || i.group === 'journal').sort(sortFn);
     const labItems = NAV_ITEMS.filter((i) => i.group === 'backtesting' || i.group === 'replay' || i.group === 'ai').sort(sortFn);
@@ -392,7 +442,13 @@ export function mountShell(root: HTMLElement): ShellHandle {
             className: 'sidebar-collapse-btn',
             title: 'Collapse panel',
             'aria-label': 'Collapse navigation panel',
-            onClick: () => updateUI({ subnavCollapsed: true, mobileMenuOpen: false }),
+            onClick: () => {
+              if (window.matchMedia('(max-width: 768px)').matches) {
+                updateUI({ mobileMenuOpen: false });
+              } else {
+                updateUI({ subnavCollapsed: true, mobileMenuOpen: false });
+              }
+            },
           },
           icon('chevron-left', 16)
         )
@@ -523,6 +579,8 @@ export function mountShell(root: HTMLElement): ShellHandle {
       )
     );
 
+    const prevBellScroll =
+      topbarRight.querySelector<HTMLElement>('[data-popover-scroll="bell"]')?.scrollTop ?? 0;
     topbarRight.innerHTML = '';
 
     // 7-Mode View Switcher dropdown
@@ -637,10 +695,13 @@ export function mountShell(root: HTMLElement): ShellHandle {
     );
     bellHost.appendChild(bellBtn);
     if (openPopover === 'bell') {
-      bellHost.appendChild(
-        h(
-          'div',
-          { className: 'tz-dropdown-menu', style: { width: '320px', maxHeight: '380px', overflowY: 'auto' } },
+      const bellMenu = h(
+        'div',
+        {
+          className: 'tz-dropdown-menu',
+          dataset: { popoverScroll: 'bell' },
+          style: { width: '320px', maxHeight: '380px', overflowY: 'auto' },
+        },
           h(
             'div',
             { className: 'flex items-center justify-between', style: { padding: '6px 10px' } },
@@ -716,8 +777,8 @@ export function mountShell(root: HTMLElement): ShellHandle {
                   )
                 )
               )
-        )
       );
+      bellHost.appendChild(bellMenu);
     }
 
     // Profile avatar menu
@@ -834,6 +895,11 @@ export function mountShell(root: HTMLElement): ShellHandle {
       ),
       profileHost
     );
+
+    if (prevBellScroll > 0) {
+      const nextBellMenu = topbarRight.querySelector<HTMLElement>('[data-popover-scroll="bell"]');
+      if (nextBellMenu) nextBellMenu.scrollTop = prevBellScroll;
+    }
   }
 
   function renderFilterBar() {
@@ -850,9 +916,14 @@ export function mountShell(root: HTMLElement): ShellHandle {
       filterSearchInput.value = f.search;
     }
 
-    // Left controls
-    const leftGroup = h('div', { className: 'filter-bar-group' });
+    // Preserve scroll positions for scrollable filter popovers before rebuilding
+    const prevAcctScroll =
+      filterAcctHost.querySelector<HTMLElement>('[data-popover-scroll="accounts"]')?.scrollTop ?? 0;
+    const prevFilterScroll =
+      filterPopoverHost.querySelector<HTMLElement>('[data-popover-scroll="filters"]')?.scrollTop ?? 0;
 
+    // Date range selector & custom range inputs
+    filterDateSlot.innerHTML = '';
     const dateSelect = h(
       'select',
       {
@@ -860,49 +931,83 @@ export function mountShell(root: HTMLElement): ShellHandle {
         style: { width: '150px' },
         'aria-label': 'Date range filter',
         onChange: (e: Event) => {
-          updateFilters({ dateRangePreset: (e.target as HTMLSelectElement).value as DateRangePreset });
+          const preset = (e.target as HTMLSelectElement).value as DateRangePreset;
+          if (preset === 'custom') {
+            const defaults = getDefaultCustomRange();
+            let startDate = f.startDate || defaults.startDate;
+            let endDate = f.endDate || defaults.endDate;
+            if (startDate && endDate && startDate > endDate) {
+              [startDate, endDate] = [endDate, startDate];
+            }
+            updateFilters({ dateRangePreset: 'custom', startDate, endDate });
+          } else {
+            updateFilters({ dateRangePreset: preset });
+          }
         },
       },
       ...DATE_PRESETS.map((p) =>
         h('option', { value: p.id, selected: f.dateRangePreset === p.id }, p.label)
       )
     );
-    leftGroup.appendChild(dateSelect);
+    filterDateSlot.appendChild(dateSelect);
 
     if (f.dateRangePreset === 'custom') {
-      leftGroup.append(
+      filterDateSlot.append(
         h('input', {
           type: 'date',
           className: 'tz-input tz-input-sm',
           style: { width: '132px' },
-          value: f.startDate || '2026-10-01',
-          onChange: (e: Event) => updateFilters({ startDate: (e.target as HTMLInputElement).value }),
+          'aria-label': 'Start date',
+          value: f.startDate || '',
+          max: f.endDate || undefined,
+          onChange: (e: Event) => {
+            const nextStart = (e.target as HTMLInputElement).value;
+            const curEnd = f.endDate || '';
+            if (nextStart && curEnd && nextStart > curEnd) {
+              updateFilters({ startDate: curEnd, endDate: nextStart });
+            } else {
+              updateFilters({ startDate: nextStart || undefined });
+            }
+          },
         }),
         h('span', { className: 'text-xs text-muted' }, '→'),
         h('input', {
           type: 'date',
           className: 'tz-input tz-input-sm',
           style: { width: '132px' },
-          value: f.endDate || '2026-12-22',
-          onChange: (e: Event) => updateFilters({ endDate: (e.target as HTMLInputElement).value }),
+          'aria-label': 'End date',
+          value: f.endDate || '',
+          min: f.startDate || undefined,
+          onChange: (e: Event) => {
+            const nextEnd = (e.target as HTMLInputElement).value;
+            const curStart = f.startDate || '';
+            if (curStart && nextEnd && curStart > nextEnd) {
+              updateFilters({ startDate: nextEnd, endDate: curStart });
+            } else {
+              updateFilters({ endDate: nextEnd || undefined });
+            }
+          },
         })
       );
     }
 
-    // Accounts multi-select dropdown
-    const acctHost = h('div', { className: 'tz-dropdown', dataset: { popoverHost: 'true' } });
+    // Accounts multi-select dropdown (filter out stale deleted account IDs)
+    const existingAccountMap = new Map(state.accounts.map((a) => [a.id, a]));
+    const validAccountIds = f.accountIds.filter((id) => existingAccountMap.has(id));
     const acctLabel =
-      f.accountIds.length === 0
+      validAccountIds.length === 0
         ? 'All Accounts'
-        : f.accountIds.length === 1
-          ? state.accounts.find((a) => a.id === f.accountIds[0])?.name || '1 Account'
-          : `${f.accountIds.length} Accounts`;
-    acctHost.appendChild(
+        : validAccountIds.length === 1
+          ? existingAccountMap.get(validAccountIds[0])?.name || '1 Account'
+          : `${validAccountIds.length} Accounts`;
+
+    filterAcctHost.innerHTML = '';
+    filterAcctHost.appendChild(
       h(
         'button',
         {
           type: 'button',
-          className: clsx('tz-btn tz-btn-secondary tz-btn-sm', f.accountIds.length > 0 && 'text-brand'),
+          className: clsx('tz-btn tz-btn-secondary tz-btn-sm', validAccountIds.length > 0 && 'text-brand'),
           onClick: () => {
             openPopover = openPopover === 'accounts' ? null : 'accounts';
             update();
@@ -914,52 +1019,55 @@ export function mountShell(root: HTMLElement): ShellHandle {
       )
     );
     if (openPopover === 'accounts') {
-      acctHost.appendChild(
+      const acctMenu = h(
+        'div',
+        {
+          className: 'tz-dropdown-menu tz-dropdown-menu-left',
+          dataset: { popoverScroll: 'accounts' },
+          style: { width: '250px', maxHeight: '360px', overflowY: 'auto' },
+        },
         h(
-          'div',
-          { className: 'tz-dropdown-menu tz-dropdown-menu-left', style: { width: '250px' } },
-          h(
+          'button',
+          {
+            type: 'button',
+            className: clsx('tz-dropdown-item', validAccountIds.length === 0 && 'active'),
+            onClick: () => updateFilters({ accountIds: [] }),
+          },
+          'All Accounts',
+          validAccountIds.length === 0 ? icon('check', 13) : null
+        ),
+        h('div', { className: 'tz-dropdown-divider' }),
+        ...state.accounts.map((a) => {
+          const checked = validAccountIds.includes(a.id);
+          return h(
             'button',
             {
               type: 'button',
-              className: clsx('tz-dropdown-item', f.accountIds.length === 0 && 'active'),
-              onClick: () => updateFilters({ accountIds: [] }),
-            },
-            'All Accounts',
-            f.accountIds.length === 0 ? icon('check', 13) : null
-          ),
-          h('div', { className: 'tz-dropdown-divider' }),
-          ...state.accounts.map((a) => {
-            const checked = f.accountIds.includes(a.id);
-            return h(
-              'button',
-              {
-                type: 'button',
-                className: clsx('tz-dropdown-item', checked && 'active'),
-                onClick: () => {
-                  const next = checked
-                    ? f.accountIds.filter((id) => id !== a.id)
-                    : [...f.accountIds, a.id];
-                  updateFilters({ accountIds: next });
-                },
+              className: clsx('tz-dropdown-item', checked && 'active'),
+              onClick: () => {
+                const next = checked
+                  ? validAccountIds.filter((id) => id !== a.id)
+                  : [...validAccountIds, a.id];
+                updateFilters({ accountIds: next });
               },
-              h(
-                'span',
-                { className: 'flex items-center gap-2 truncate' },
-                h('span', { style: { width: '8px', height: '8px', borderRadius: '99px', background: a.color, flexShrink: '0' } }),
-                h('span', { className: 'truncate' }, a.name)
-              ),
-              checked ? icon('check', 13) : null
-            );
-          })
-        )
+            },
+            h(
+              'span',
+              { className: 'flex items-center gap-2 truncate' },
+              h('span', { style: { width: '8px', height: '8px', borderRadius: '99px', background: a.color, flexShrink: '0' } }),
+              h('span', { className: 'truncate' }, a.name)
+            ),
+            checked ? icon('check', 13) : null
+          );
+        })
       );
+      filterAcctHost.appendChild(acctMenu);
+      if (prevAcctScroll > 0) acctMenu.scrollTop = prevAcctScroll;
     }
-    leftGroup.appendChild(acctHost);
 
     // Multi-filter popover
-    const filterHost = h('div', { className: 'tz-dropdown', dataset: { popoverHost: 'true' } });
-    filterHost.appendChild(
+    filterPopoverHost.innerHTML = '';
+    filterPopoverHost.appendChild(
       h(
         'button',
         {
@@ -981,157 +1089,217 @@ export function mountShell(root: HTMLElement): ShellHandle {
       const toggleArr = <T extends string>(arr: T[], val: T): T[] =>
         arr.includes(val) ? arr.filter((x) => x !== val) : [...arr, val];
 
-      filterHost.appendChild(
+      const tagSet = new Set<string>();
+      for (const cat of state.customTagCategories ?? []) {
+        for (const v of cat.values ?? []) if (v) tagSet.add(v);
+      }
+      for (const t of state.trades) {
+        for (const tg of t.tags ?? []) if (tg) tagSet.add(tg);
+        for (const vals of Object.values(t.customTags ?? {})) {
+          for (const v of vals ?? []) if (v) tagSet.add(v);
+        }
+      }
+      for (const tg of f.tags) if (tg) tagSet.add(tg);
+      const availableTags = Array.from(tagSet).sort((a, b) => a.localeCompare(b));
+
+      const filterMenu = h(
+        'div',
+        {
+          className: 'tz-dropdown-menu tz-dropdown-menu-left',
+          dataset: { popoverScroll: 'filters' },
+          style: { width: '340px', maxHeight: '460px', overflowY: 'auto', padding: '12px', display: 'flex', flexDirection: 'column', gap: '12px' },
+        },
         h(
           'div',
-          {
-            className: 'tz-dropdown-menu tz-dropdown-menu-left',
-            style: { width: '340px', maxHeight: '460px', overflowY: 'auto', padding: '12px', display: 'flex', flexDirection: 'column', gap: '12px' },
-          },
+          { className: 'flex-col gap-1' },
+          h('span', { className: 'tz-label' }, 'Asset Class'),
           h(
             'div',
-            { className: 'flex-col gap-1' },
-            h('span', { className: 'tz-label' }, 'Asset Class'),
-            h(
-              'div',
-              { className: 'flex flex-wrap gap-1' },
-              ...(['Futures', 'Stocks', 'Options', 'Forex', 'Crypto'] as AssetClass[]).map((ac) =>
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: clsx('tz-chip', f.assetClasses.includes(ac) && 'tz-chip-active'),
-                    style: { height: '24px', fontSize: '11px' },
-                    onClick: () => updateFilters({ assetClasses: toggleArr(f.assetClasses, ac) }),
-                  },
-                  ac
-                )
-              )
-            )
-          ),
-          h(
-            'div',
-            { className: 'flex-col gap-1' },
-            h('span', { className: 'tz-label' }, 'Direction'),
-            h(
-              'div',
-              { className: 'flex gap-1' },
-              ...(['Long', 'Short'] as TradeSide[]).map((sd) =>
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: clsx('tz-chip', f.sides.includes(sd) && 'tz-chip-active'),
-                    style: { height: '24px', fontSize: '11px' },
-                    onClick: () => updateFilters({ sides: toggleArr(f.sides, sd) }),
-                  },
-                  sd
-                )
-              )
-            )
-          ),
-          h(
-            'div',
-            { className: 'flex-col gap-1' },
-            h('span', { className: 'tz-label' }, 'Status'),
-            h(
-              'div',
-              { className: 'flex flex-wrap gap-1' },
-              ...(['Win', 'Loss', 'Breakeven', 'Open'] as TradeStatus[]).map((st) =>
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: clsx('tz-chip', f.statuses.includes(st) && 'tz-chip-active'),
-                    style: { height: '24px', fontSize: '11px' },
-                    onClick: () => updateFilters({ statuses: toggleArr(f.statuses, st) }),
-                  },
-                  st
-                )
-              )
-            )
-          ),
-          h(
-            'div',
-            { className: 'flex-col gap-1' },
-            h('span', { className: 'tz-label' }, 'Playbook'),
-            h(
-              'div',
-              { className: 'flex flex-wrap gap-1' },
-              ...state.playbooks.map((pb) =>
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: clsx('tz-chip', f.playbookIds.includes(pb.id) && 'tz-chip-active'),
-                    style: { height: '24px', fontSize: '11px' },
-                    onClick: () => updateFilters({ playbookIds: toggleArr(f.playbookIds, pb.id) }),
-                  },
-                  `${pb.emoji} ${pb.name.split(' ')[0]}`
-                )
-              )
-            )
-          ),
-          h(
-            'div',
-            { className: 'flex-col gap-1' },
-            h('span', { className: 'tz-label' }, 'Mistakes'),
-            h(
-              'div',
-              { className: 'flex flex-wrap gap-1' },
-              ...MISTAKE_OPTIONS.map((mk) =>
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: clsx('tz-chip', f.mistakes.includes(mk) && 'tz-chip-active'),
-                    style: { height: '24px', fontSize: '11px' },
-                    onClick: () => updateFilters({ mistakes: toggleArr(f.mistakes, mk) }),
-                  },
-                  mk
-                )
-              )
-            )
-          ),
-          h(
-            'div',
-            { className: 'flex items-center justify-between', style: { paddingTop: '6px', borderTop: '1px solid var(--border-subtle)' } },
-            h(
-              'label',
-              { className: 'tz-toggle' },
-              h('input', {
-                type: 'checkbox',
-                checked: f.includeBacktest,
-                onChange: (e: Event) => updateFilters({ includeBacktest: (e.target as HTMLInputElement).checked }),
-              }),
-              h('span', { className: 'tz-toggle-track' }, h('span', { className: 'tz-toggle-thumb' })),
-              h('span', { className: 'tz-toggle-label text-xs' }, 'Include Backtest Trades')
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'tz-btn tz-btn-ghost tz-btn-sm text-loss',
-                onClick: () => {
-                  resetFilters();
-                  openPopover = null;
+            { className: 'flex flex-wrap gap-1' },
+            ...(['Futures', 'Stocks', 'Options', 'Forex', 'Crypto'] as AssetClass[]).map((ac) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: clsx('tz-chip', f.assetClasses.includes(ac) && 'tz-chip-active'),
+                  style: { height: '24px', fontSize: '11px' },
+                  onClick: () => updateFilters({ assetClasses: toggleArr(f.assetClasses, ac) }),
                 },
-              },
-              'Reset'
+                ac
+              )
             )
+          )
+        ),
+        h(
+          'div',
+          { className: 'flex-col gap-1' },
+          h('span', { className: 'tz-label' }, 'Direction'),
+          h(
+            'div',
+            { className: 'flex gap-1' },
+            ...(['Long', 'Short'] as TradeSide[]).map((sd) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: clsx('tz-chip', f.sides.includes(sd) && 'tz-chip-active'),
+                  style: { height: '24px', fontSize: '11px' },
+                  onClick: () => updateFilters({ sides: toggleArr(f.sides, sd) }),
+                },
+                sd
+              )
+            )
+          )
+        ),
+        h(
+          'div',
+          { className: 'flex-col gap-1' },
+          h('span', { className: 'tz-label' }, 'Status'),
+          h(
+            'div',
+            { className: 'flex flex-wrap gap-1' },
+            ...(['Win', 'Loss', 'Breakeven', 'Open'] as TradeStatus[]).map((st) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: clsx('tz-chip', f.statuses.includes(st) && 'tz-chip-active'),
+                  style: { height: '24px', fontSize: '11px' },
+                  onClick: () => updateFilters({ statuses: toggleArr(f.statuses, st) }),
+                },
+                st
+              )
+            )
+          )
+        ),
+        h(
+          'div',
+          { className: 'flex-col gap-1' },
+          h('span', { className: 'tz-label' }, 'Playbook'),
+          h(
+            'div',
+            { className: 'flex flex-wrap gap-1' },
+            ...state.playbooks.map((pb) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: clsx('tz-chip', f.playbookIds.includes(pb.id) && 'tz-chip-active'),
+                  style: { height: '24px', fontSize: '11px' },
+                  onClick: () => updateFilters({ playbookIds: toggleArr(f.playbookIds, pb.id) }),
+                },
+                `${pb.emoji} ${pb.name.split(' ')[0]}`
+              )
+            )
+          )
+        ),
+        h(
+          'div',
+          { className: 'flex-col gap-1' },
+          h('span', { className: 'tz-label' }, 'Mistakes'),
+          h(
+            'div',
+            { className: 'flex flex-wrap gap-1' },
+            ...MISTAKE_OPTIONS.map((mk) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: clsx('tz-chip', f.mistakes.includes(mk) && 'tz-chip-active'),
+                  style: { height: '24px', fontSize: '11px' },
+                  onClick: () => updateFilters({ mistakes: toggleArr(f.mistakes, mk) }),
+                },
+                mk
+              )
+            )
+          )
+        ),
+        availableTags.length > 0
+          ? h(
+              'div',
+              { className: 'flex-col gap-1' },
+              h('span', { className: 'tz-label' }, 'Tags'),
+              h(
+                'div',
+                { className: 'flex flex-wrap gap-1' },
+                ...availableTags.map((tg) =>
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: clsx('tz-chip', f.tags.includes(tg) && 'tz-chip-active'),
+                      style: { height: '24px', fontSize: '11px' },
+                      onClick: () => updateFilters({ tags: toggleArr(f.tags, tg) }),
+                    },
+                    tg
+                  )
+                )
+              )
+            )
+          : null,
+        h(
+          'div',
+          { className: 'flex-col gap-1' },
+          h('span', { className: 'tz-label' }, 'Minimum Rating'),
+          h(
+            'select',
+            {
+              className: 'tz-select tz-select-sm',
+              'aria-label': 'Minimum trade rating',
+              onChange: (e: Event) => {
+                const raw = (e.target as HTMLSelectElement).value;
+                updateFilters({ minRating: raw ? Number(raw) : undefined });
+              },
+            },
+            h('option', { value: '', selected: f.minRating === undefined }, 'Any rating'),
+            ...[1, 2, 3, 4, 5].map((r) =>
+              h(
+                'option',
+                { value: String(r), selected: f.minRating === r },
+                `${r}+ ${'★'.repeat(r)}`
+              )
+            )
+          )
+        ),
+        h(
+          'div',
+          { className: 'flex items-center justify-between', style: { paddingTop: '6px', borderTop: '1px solid var(--border-subtle)' } },
+          h(
+            'label',
+            { className: 'tz-toggle' },
+            h('input', {
+              type: 'checkbox',
+              checked: f.includeBacktest,
+              onChange: (e: Event) => updateFilters({ includeBacktest: (e.target as HTMLInputElement).checked }),
+            }),
+            h('span', { className: 'tz-toggle-track' }, h('span', { className: 'tz-toggle-thumb' })),
+            h('span', { className: 'tz-toggle-label text-xs' }, 'Include Backtest Trades')
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'tz-btn tz-btn-ghost tz-btn-sm text-loss',
+              onClick: () => {
+                clearAllFilters();
+                openPopover = null;
+              },
+            },
+            'Reset'
           )
         )
       );
+      filterPopoverHost.appendChild(filterMenu);
+      if (prevFilterScroll > 0) filterMenu.scrollTop = prevFilterScroll;
     }
-    leftGroup.appendChild(filterHost);
-
-    // Search input wrapper (keep stable input node so focus is never lost!)
-    const searchWrap = h('div', { className: 'tz-input-wrap' }, h('span', { className: 'tz-input-icon' }, icon('search', 13)), filterSearchInput);
-    leftGroup.appendChild(searchWrap);
 
     // Active filter chips + Clear All
-    const rightGroup = h('div', { className: 'filter-bar-group' });
+    filterRightGroup.innerHTML = '';
     const chips: Array<{ label: string; remove: () => void }> = [];
+    for (const id of validAccountIds) {
+      const name = existingAccountMap.get(id)?.name || 'Account';
+      chips.push({ label: name, remove: () => updateFilters({ accountIds: f.accountIds.filter((x) => x !== id) }) });
+    }
     for (const ac of f.assetClasses) chips.push({ label: ac, remove: () => updateFilters({ assetClasses: f.assetClasses.filter((x) => x !== ac) }) });
     for (const sd of f.sides) chips.push({ label: sd, remove: () => updateFilters({ sides: f.sides.filter((x) => x !== sd) }) });
     for (const st of f.statuses) chips.push({ label: st, remove: () => updateFilters({ statuses: f.statuses.filter((x) => x !== st) }) });
@@ -1140,10 +1308,23 @@ export function mountShell(root: HTMLElement): ShellHandle {
       chips.push({ label: name, remove: () => updateFilters({ playbookIds: f.playbookIds.filter((x) => x !== pid) }) });
     }
     for (const mk of f.mistakes) chips.push({ label: mk, remove: () => updateFilters({ mistakes: f.mistakes.filter((x) => x !== mk) }) });
+    for (const tg of f.tags) chips.push({ label: `#${tg}`, remove: () => updateFilters({ tags: f.tags.filter((x) => x !== tg) }) });
+    if (f.minRating !== undefined) chips.push({ label: `${f.minRating}+ ★`, remove: () => updateFilters({ minRating: undefined }) });
+    if (f.search.trim()) {
+      const q = f.search.trim();
+      chips.push({
+        label: `"${q.length > 16 ? `${q.slice(0, 15)}…` : q}"`,
+        remove: () => {
+          onSearchDebounced.cancel();
+          filterSearchInput.value = '';
+          updateFilters({ search: '' });
+        },
+      });
+    }
     if (f.includeBacktest) chips.push({ label: '+Backtest', remove: () => updateFilters({ includeBacktest: false }) });
 
     for (const c of chips.slice(0, 5)) {
-      rightGroup.appendChild(
+      filterRightGroup.appendChild(
         h(
           'span',
           { className: 'tz-chip tz-chip-active tz-chip-removable', style: { height: '24px', fontSize: '11px' } },
@@ -1152,42 +1333,47 @@ export function mountShell(root: HTMLElement): ShellHandle {
         )
       );
     }
+    if (chips.length > 5) {
+      const remaining = chips.length - 5;
+      filterRightGroup.appendChild(
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'tz-chip tz-chip-active',
+            style: { height: '24px', fontSize: '11px', cursor: 'pointer' },
+            title: `Show ${remaining} more active filters`,
+            onClick: () => {
+              openPopover = 'filters';
+              update();
+            },
+          },
+          `+${remaining} more`
+        )
+      );
+    }
     if (activeCount > 0) {
-      rightGroup.appendChild(
+      filterRightGroup.appendChild(
         h(
           'button',
           {
             type: 'button',
             className: 'tz-btn tz-btn-ghost tz-btn-sm text-loss',
             style: { height: '26px' },
-            onClick: () => resetFilters(),
+            onClick: () => clearAllFilters(),
           },
           'Clear All'
         )
       );
     }
-
-    const searchHadFocus = document.activeElement === filterSearchInput;
-    const selStart = searchHadFocus ? filterSearchInput.selectionStart : null;
-    const selEnd = searchHadFocus ? filterSearchInput.selectionEnd : null;
-
-    filterBarEl.innerHTML = '';
-    filterBarEl.append(leftGroup, rightGroup);
-
-    if (searchHadFocus) {
-      filterSearchInput.focus({ preventScroll: true });
-      if (selStart !== null && selEnd !== null) {
-        try {
-          filterSearchInput.setSelectionRange(selStart, selEnd);
-        } catch {
-          // Ignore range errors
-        }
-      }
-    }
   }
 
   function update() {
     const ui = getUI();
+    if (ui.route !== lastRoute) {
+      lastRoute = ui.route;
+      openPopover = null;
+    }
     sidebarEl.className = clsx('sidebar', ui.mobileMenuOpen && 'mobile-open');
     mobileBackdrop.style.display = ui.mobileMenuOpen ? 'block' : 'none';
     aiFab.style.display =
@@ -1205,6 +1391,8 @@ export function mountShell(root: HTMLElement): ShellHandle {
     contentEl,
     update,
     destroy: () => {
+      onSearchDebounced.cancel();
+      filterSearchInput.removeEventListener('input', onSearchDebounced);
       document.removeEventListener('click', onDocClick);
       document.removeEventListener('keydown', onDocKey);
       unsubSync();

@@ -19,7 +19,7 @@ import {
   type PriceLine,
 } from '../lib/candlestick';
 import { renderAreaChart, type ChartHandle } from '../lib/charts';
-import { clsx, h, mountModal, toast } from '../lib/dom';
+import { clsx, h, mountModal, toast, type OverlayHandle } from '../lib/dom';
 import { icon } from '../lib/icons';
 import { getState, updateState } from '../lib/store';
 import type {
@@ -579,13 +579,30 @@ function calcRealizedR(
   stopLoss: number | undefined,
   quantity: number,
   multiplier: number,
+  initialRiskUsd?: number,
 ): number {
+  const pnl = calcTradePnl(side, entryPrice, exitPrice, quantity, multiplier);
+  if (initialRiskUsd !== undefined && Number.isFinite(initialRiskUsd) && initialRiskUsd > 0) {
+    return Number((pnl / initialRiskUsd).toFixed(2));
+  }
   if (!stopLoss || !Number.isFinite(stopLoss)) return 0;
   const riskPerUnit = Math.abs(entryPrice - stopLoss);
   if (riskPerUnit <= 1e-8) return 0;
-  const pnl = calcTradePnl(side, entryPrice, exitPrice, quantity, multiplier);
   const riskUsd = riskPerUnit * quantity * multiplier;
   return riskUsd > 0 ? Number((pnl / riskUsd).toFixed(2)) : 0;
+}
+
+function hasTradeInitialRisk(t: BacktestTrade): boolean {
+  if (typeof t.initialRisk === 'number' && Number.isFinite(t.initialRisk) && t.initialRisk > 0) {
+    return true;
+  }
+  const initSl = t.initialStopLoss ?? t.stopLoss;
+  return (
+    typeof initSl === 'number' &&
+    Number.isFinite(initSl) &&
+    initSl > 0 &&
+    Math.abs(t.entryPrice - initSl) > 1e-8
+  );
 }
 
 function snapPrice(raw: number, tickSize: number, decimals: number): number {
@@ -602,9 +619,25 @@ function computeStats(session: BacktestSession, trades: BacktestTrade[]) {
   const netPnl = closed.reduce((s, t) => s + t.pnl, 0);
   const winRate = closed.length > 0 ? (wins.length / closed.length) * 100 : 0;
   const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? Infinity : 0;
-  const avgR = closed.length > 0 ? closed.reduce((s, t) => s + t.realizedR, 0) / closed.length : 0;
+  const riskTrades = closed.filter(hasTradeInitialRisk);
+  const avgR =
+    riskTrades.length > 0
+      ? riskTrades.reduce((s, t) => s + t.realizedR, 0) / riskTrades.length
+      : 0;
   const balance = Number((session.initialBalance + netPnl).toFixed(2));
-  return { closed, wins, losses, grossProfit, grossLoss, netPnl, winRate, profitFactor, avgR, balance };
+  return {
+    closed,
+    wins,
+    losses,
+    grossProfit,
+    grossLoss,
+    netPnl,
+    winRate,
+    profitFactor,
+    avgR,
+    riskTradeCount: riskTrades.length,
+    balance,
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -633,6 +666,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
     initialBalance: 50000,
     currentBalance: 50000,
     currentBarIndex: 120,
+    barCount: DEFAULT_BAR_COUNT,
     speed: 1,
     trades: [],
     indicators: [
@@ -662,11 +696,25 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
   } else {
     activeSession = createFallbackSession();
     sessions = [activeSession];
+    const fallbackSnapshot: BacktestSession = {
+      ...activeSession,
+      trades: [],
+      indicators: activeSession.indicators.map((i) => ({ ...i })),
+      drawings: [],
+    };
+    updateState(
+      (s) => {
+        if (s.backtestSessions.length === 0) {
+          s.backtestSessions.push(fallbackSnapshot);
+        }
+      },
+      { skipNotify: true },
+    );
   }
   persistedActiveSessionId = activeSession.id;
 
   // Working local studio state (prevents re-render flicker during playback)
-  let barCount = sessionBarCountCache.get(activeSession.id) ?? DEFAULT_BAR_COUNT;
+  let barCount = activeSession.barCount ?? sessionBarCountCache.get(activeSession.id) ?? DEFAULT_BAR_COUNT;
   let bars: OHLCVBar[] = [];
   let cursor = MIN_CURSOR;
   let speed = SPEEDS.includes(activeSession.speed) ? activeSession.speed : 1;
@@ -689,6 +737,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
   // Active handles for strict cleanup
   let chart: CandlestickChart | null = null;
   let equityChartHandle: ChartHandle | null = null;
+  let activeModalHandle: OverlayHandle | null = null;
   let destroyed = false;
 
   const getCurrentBar = (): OHLCVBar =>
@@ -704,8 +753,10 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
   const getProfile = () => getSymbolProfile(activeSession.symbol, getCurrentBar().close);
 
   const loadSessionBars = (keepCursor = false) => {
-    barCount = sessionBarCountCache.get(activeSession.id) ?? DEFAULT_BAR_COUNT;
-    const seed = `${activeSession.id}-${activeSession.symbol}-${activeSession.timeframe}`;
+    barCount = activeSession.barCount ?? sessionBarCountCache.get(activeSession.id) ?? DEFAULT_BAR_COUNT;
+    activeSession.barCount = barCount;
+    sessionBarCountCache.set(activeSession.id, barCount);
+    const seed = `${activeSession.id}-${activeSession.symbol}`;
     bars = generateBars(activeSession.symbol, activeSession.timeframe, barCount, seed);
     if (!keepCursor) {
       cursor = Math.max(MIN_CURSOR, Math.min(bars.length, activeSession.currentBarIndex || 120));
@@ -738,19 +789,23 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
     return 1;
   };
 
-  const getOpenTrades = () => activeSession.trades.filter((t) => t.status === 'Open');
+  const getVisibleOpenTrades = () => {
+    const curTime = getCurrentBar().time;
+    return activeSession.trades.filter((t) => t.status === 'Open' && t.entryTime <= curTime);
+  };
 
   const getFloatingPnl = (): number => {
-    const cur = getCurrentBar().close;
+    const curBar = getCurrentBar();
+    const cur = curBar.close;
     const prof = getProfile();
-    return getOpenTrades().reduce(
-      (sum, t) => sum + calcTradePnl(t.side, t.entryPrice, cur, t.quantity, prof.multiplier),
-      0,
-    );
+    return activeSession.trades
+      .filter((t) => t.status === 'Open' && t.entryTime <= curBar.time)
+      .reduce((sum, t) => sum + calcTradePnl(t.side, t.entryPrice, cur, t.quantity, prof.multiplier), 0);
   };
 
   const persistSessionToStore = (notify = false) => {
     activeSession.currentBarIndex = cursor;
+    activeSession.barCount = barCount;
     activeSession.speed = speed;
     activeSession.indicators = chartConfigToSessionIndicators(indicators);
     if (chart) {
@@ -801,6 +856,14 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
   for (const sym of SYMBOL_KEYS) {
     symbolSelect.appendChild(h('option', { value: sym }, sym));
   }
+  const ensureSymbolOption = (sym: string) => {
+    if (!sym) return;
+    const exists = Array.from(symbolSelect.options).some((opt) => opt.value === sym);
+    if (!exists) {
+      symbolSelect.appendChild(h('option', { value: sym }, sym));
+    }
+  };
+  ensureSymbolOption(activeSession.symbol);
   symbolSelect.value = activeSession.symbol;
 
   const tfGroup = h('div', { className: 'tz-segmented' });
@@ -1259,7 +1322,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
   }
 
   function syncSideTabButtons() {
-    const openCount = getOpenTrades().length;
+    const openCount = getVisibleOpenTrades().length;
     const closedCount = activeSession.trades.filter((t) => t.status === 'Closed').length;
     const posBtn = sideTabButtons.get('positions');
     if (posBtn) posBtn.textContent = openCount > 0 ? `Pos (${openCount})` : 'Pos';
@@ -1284,7 +1347,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
     const floating = getFloatingPnl();
     const equity = stats.balance + floating;
     const sessionPnl = stats.netPnl + floating;
-    const openCount = getOpenTrades().length;
+    const openCount = getVisibleOpenTrades().length;
 
     hudBalance.textContent = fmtMoney(stats.balance, false, true);
     hudEquity.textContent = fmtMoney(equity, false, true);
@@ -1371,7 +1434,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
         });
       }
 
-      if (t.status === 'Open') {
+      if (t.status === 'Open' && t.entryTime <= maxBarTime) {
         const upnl = calcTradePnl(t.side, t.entryPrice, curClose, t.quantity, prof.multiplier);
         lines.push({
           id: `entry-${t.id}`,
@@ -1416,7 +1479,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
     chart.setPriceLines(lines);
   }
 
-  function evaluateTriggersOnBar(bar: OHLCVBar) {
+  function evaluateTriggersOnBar(bar: OHLCVBar, opts?: { deferSideEffects?: boolean }): boolean {
     const prof = getProfile();
     let triggeredAny = false;
 
@@ -1426,50 +1489,85 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
 
       let hitPrice: number | null = null;
       let reason: 'TP' | 'SL' | null = null;
+      let gapFill = false;
+
+      const hasSL = t.stopLoss !== undefined && t.stopLoss > 0;
+      const hasTP = t.takeProfit !== undefined && t.takeProfit > 0;
 
       if (t.side === 'Long') {
-        const hitSL = t.stopLoss !== undefined && t.stopLoss > 0 && bar.low <= t.stopLoss;
-        const hitTP = t.takeProfit !== undefined && t.takeProfit > 0 && bar.high >= t.takeProfit;
-        // Conservative ordering: stop loss triggers first if both levels print inside same candle
-        if (hitSL) {
-          hitPrice = t.stopLoss!;
+        // Check gap fills at bar open first
+        if (hasSL && bar.open <= t.stopLoss!) {
+          hitPrice = bar.open;
           reason = 'SL';
-        } else if (hitTP) {
-          hitPrice = t.takeProfit!;
+          gapFill = true;
+        } else if (hasTP && bar.open >= t.takeProfit!) {
+          hitPrice = bar.open;
           reason = 'TP';
+          gapFill = true;
+        } else {
+          const hitSL = hasSL && bar.low <= t.stopLoss!;
+          const hitTP = hasTP && bar.high >= t.takeProfit!;
+          // Conservative ordering: stop loss triggers first if both levels print inside same candle
+          if (hitSL) {
+            hitPrice = t.stopLoss!;
+            reason = 'SL';
+          } else if (hitTP) {
+            hitPrice = t.takeProfit!;
+            reason = 'TP';
+          }
         }
       } else {
-        const hitSL = t.stopLoss !== undefined && t.stopLoss > 0 && bar.high >= t.stopLoss;
-        const hitTP = t.takeProfit !== undefined && t.takeProfit > 0 && bar.low <= t.takeProfit;
-        if (hitSL) {
-          hitPrice = t.stopLoss!;
+        // Check gap fills at bar open first
+        if (hasSL && bar.open >= t.stopLoss!) {
+          hitPrice = bar.open;
           reason = 'SL';
-        } else if (hitTP) {
-          hitPrice = t.takeProfit!;
+          gapFill = true;
+        } else if (hasTP && bar.open <= t.takeProfit!) {
+          hitPrice = bar.open;
           reason = 'TP';
+          gapFill = true;
+        } else {
+          const hitSL = hasSL && bar.high >= t.stopLoss!;
+          const hitTP = hasTP && bar.low <= t.takeProfit!;
+          if (hitSL) {
+            hitPrice = t.stopLoss!;
+            reason = 'SL';
+          } else if (hitTP) {
+            hitPrice = t.takeProfit!;
+            reason = 'TP';
+          }
         }
       }
 
       if (hitPrice !== null && reason) {
+        const sym = t.symbol || activeSession.symbol;
         const pnl = calcTradePnl(t.side, t.entryPrice, hitPrice, t.quantity, prof.multiplier);
-        const r = calcRealizedR(t.side, t.entryPrice, hitPrice, t.stopLoss, t.quantity, prof.multiplier);
+        const r = calcRealizedR(
+          t.side,
+          t.entryPrice,
+          hitPrice,
+          t.initialStopLoss ?? t.stopLoss,
+          t.quantity,
+          prof.multiplier,
+          t.initialRisk,
+        );
         t.status = 'Closed';
         t.exitPrice = hitPrice;
         t.exitTime = bar.time;
         t.pnl = pnl;
         t.realizedR = r;
-        t.notes = `${reason} hit @ ${formatPrice(hitPrice, activeSession.symbol)}`;
+        t.notes = `${reason}${gapFill ? ' gap fill' : ' hit'} @ ${formatPrice(hitPrice, sym)}`;
         triggeredAny = true;
 
         toast(
-          `${reason === 'TP' ? 'Take Profit' : 'Stop Loss'} Hit · ${activeSession.symbol} ${t.side} ${fmtMoney(pnl, true)} (${formatR(r)})`,
+          `${reason === 'TP' ? 'Take Profit' : 'Stop Loss'} ${gapFill ? 'Gap Fill' : 'Hit'} · ${sym} ${t.side} ${fmtMoney(pnl, true)} (${formatR(r)})`,
           pnl >= 0 ? 'success' : 'error',
           4200,
         );
       }
     }
 
-    if (triggeredAny) {
+    if (triggeredAny && !opts?.deferSideEffects) {
       activeSession.currentBalance = computeStats(activeSession, activeSession.trades).balance;
       persistSessionToStore(false);
       syncSideTabButtons();
@@ -1477,11 +1575,20 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
         renderSidePanelContent();
       }
     }
+
+    return triggeredAny;
   }
 
   /* ----------------------- Order Execution Actions ------------------------ */
 
   function placeMarketOrder() {
+    const stats = computeStats(activeSession, activeSession.trades);
+    const floating = getFloatingPnl();
+    if (stats.balance + floating <= 0) {
+      toast('Insufficient equity to open a new order.', 'error');
+      return;
+    }
+
     const bar = getCurrentBar();
     const prof = getProfile();
     const qty = Math.max(0.01, Number(orderQty) || 1);
@@ -1511,12 +1618,20 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
       }
     }
 
+    const initialRisk =
+      validSl !== undefined
+        ? Number((Math.abs(entry - validSl) * qty * prof.multiplier).toFixed(2))
+        : undefined;
+
     const trade: BacktestTrade = {
       id: `btt-${Date.now().toString(36)}-${Math.floor(Math.random() * 1000)}`,
+      symbol: activeSession.symbol,
       side: orderSide,
       entryTime: bar.time,
       entryPrice: entry,
       stopLoss: validSl,
+      initialStopLoss: validSl,
+      initialRisk,
       takeProfit: validTp,
       quantity: qty,
       pnl: 0,
@@ -1545,20 +1660,48 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
   function moveStopToBreakeven(tradeId: string) {
     const t = activeSession.trades.find((x) => x.id === tradeId && x.status === 'Open');
     if (!t) return;
+    const sym = t.symbol || activeSession.symbol;
+    const cur = getCurrentBar().close;
+    if ((t.side === 'Long' && cur <= t.entryPrice) || (t.side === 'Short' && cur >= t.entryPrice)) {
+      toast(
+        `Cannot move SL to breakeven: price (${formatPrice(cur, sym)}) is at or worse than entry (${formatPrice(t.entryPrice, sym)}).`,
+        'warning',
+      );
+      return;
+    }
+    if (t.initialStopLoss === undefined && t.stopLoss !== undefined && t.stopLoss > 0) {
+      t.initialStopLoss = t.stopLoss;
+    }
+    if (t.initialRisk === undefined && t.initialStopLoss !== undefined && t.initialStopLoss > 0) {
+      const riskPerUnit = Math.abs(t.entryPrice - t.initialStopLoss);
+      if (riskPerUnit > 1e-8) {
+        const tradeProf = getSymbolProfile(sym, t.entryPrice);
+        t.initialRisk = Number((riskPerUnit * t.quantity * tradeProf.multiplier).toFixed(2));
+      }
+    }
     t.stopLoss = t.entryPrice;
     persistSessionToStore(false);
     syncChartOverlays();
     refreshLivePanelValues();
-    toast(`Moved Stop Loss to breakeven (${formatPrice(t.entryPrice, activeSession.symbol)})`, 'info', 2600);
+    toast(`Moved Stop Loss to breakeven (${formatPrice(t.entryPrice, sym)})`, 'info', 2600);
   }
 
   function closePosition(tradeId: string) {
     const t = activeSession.trades.find((x) => x.id === tradeId && x.status === 'Open');
     if (!t) return;
+    const sym = t.symbol || activeSession.symbol;
     const bar = getCurrentBar();
     const prof = getProfile();
     const pnl = calcTradePnl(t.side, t.entryPrice, bar.close, t.quantity, prof.multiplier);
-    const r = calcRealizedR(t.side, t.entryPrice, bar.close, t.stopLoss, t.quantity, prof.multiplier);
+    const r = calcRealizedR(
+      t.side,
+      t.entryPrice,
+      bar.close,
+      t.initialStopLoss ?? t.stopLoss,
+      t.quantity,
+      prof.multiplier,
+      t.initialRisk,
+    );
     t.status = 'Closed';
     t.exitPrice = bar.close;
     t.exitTime = bar.time;
@@ -1572,18 +1715,26 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
     syncChartOverlays();
     updateHUD();
     renderSidePanelContent();
-    toast(`Closed ${activeSession.symbol} ${t.side} · ${fmtMoney(pnl, true)} (${formatR(r)})`, pnl >= 0 ? 'success' : 'error');
+    toast(`Closed ${sym} ${t.side} · ${fmtMoney(pnl, true)} (${formatR(r)})`, pnl >= 0 ? 'success' : 'error');
   }
 
   function closeAllPositions() {
-    const opens = getOpenTrades();
+    const opens = getVisibleOpenTrades();
     if (opens.length === 0) return;
     const bar = getCurrentBar();
     const prof = getProfile();
     let total = 0;
     for (const t of opens) {
       const pnl = calcTradePnl(t.side, t.entryPrice, bar.close, t.quantity, prof.multiplier);
-      const r = calcRealizedR(t.side, t.entryPrice, bar.close, t.stopLoss, t.quantity, prof.multiplier);
+      const r = calcRealizedR(
+        t.side,
+        t.entryPrice,
+        bar.close,
+        t.initialStopLoss ?? t.stopLoss,
+        t.quantity,
+        prof.multiplier,
+        t.initialRisk,
+      );
       t.status = 'Closed';
       t.exitPrice = bar.close;
       t.exitTime = bar.time;
@@ -1676,7 +1827,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
 
   function renderMiniOpenPositions(target: HTMLElement) {
     target.innerHTML = '';
-    const opens = getOpenTrades();
+    const opens = getVisibleOpenTrades();
     if (opens.length === 0) return;
 
     const bar = getCurrentBar();
@@ -1698,8 +1849,18 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
     );
 
     for (const t of opens) {
+      const sym = t.symbol || activeSession.symbol;
       const upnl = calcTradePnl(t.side, t.entryPrice, bar.close, t.quantity, prof.multiplier);
-      const ur = calcRealizedR(t.side, t.entryPrice, bar.close, t.stopLoss, t.quantity, prof.multiplier);
+      const hasRisk = hasTradeInitialRisk(t);
+      const ur = calcRealizedR(
+        t.side,
+        t.entryPrice,
+        bar.close,
+        t.initialStopLoss ?? t.stopLoss,
+        t.quantity,
+        prof.multiplier,
+        t.initialRisk,
+      );
       target.appendChild(
         h(
           'div',
@@ -1711,7 +1872,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
               'div',
               { className: 'flex items-center gap-1' },
               h('span', { className: t.side === 'Long' ? 'tz-pill-long' : 'tz-pill-short' }, t.side),
-              h('span', { className: 'font-mono text-xs font-semibold' }, `${t.quantity} @ ${formatPrice(t.entryPrice, activeSession.symbol)}`),
+              h('span', { className: 'font-mono text-xs font-semibold' }, `${t.quantity} @ ${formatPrice(t.entryPrice, sym)}`),
             ),
             h(
               'span',
@@ -1719,7 +1880,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
                 className: 'font-mono text-xs font-bold',
                 style: { color: upnl >= 0 ? 'var(--profit-strong)' : 'var(--loss-strong)' },
               },
-              `${fmtMoney(upnl, true)}${t.stopLoss ? ` (${formatR(ur, 1)})` : ''}`,
+              `${fmtMoney(upnl, true)}${hasRisk ? ` (${formatR(ur, 1)})` : ''}`,
             ),
           ),
           h(
@@ -1856,11 +2017,31 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
     }) as HTMLInputElement;
 
     const setRTarget = (mult: number) => {
+      const curProf = getProfile();
       const cur = getCurrentBar().close;
+      if (!Number.isFinite(cur) || cur <= 0) return;
+      if (!Number.isFinite(orderSl) || orderSl <= 0) {
+        toast('Enter a valid positive Stop Loss first.', 'warning');
+        return;
+      }
+      if ((orderSide === 'Long' && orderSl >= cur) || (orderSide === 'Short' && orderSl <= cur)) {
+        toast(
+          orderSide === 'Long'
+            ? 'For Long orders, Stop Loss must be below current price.'
+            : 'For Short orders, Stop Loss must be above current price.',
+          'warning',
+        );
+        return;
+      }
       const dist = Math.abs(cur - orderSl);
-      if (dist <= 0) return;
+      if (!Number.isFinite(dist) || dist <= 0) return;
       const dir = orderSide === 'Long' ? 1 : -1;
-      orderTp = snapPrice(cur + dir * dist * mult, prof.tickSize, prof.decimals);
+      const rawTp = cur + dir * dist * mult;
+      if (!Number.isFinite(rawTp)) return;
+      const clampedTp = Math.max(curProf.tickSize, rawTp);
+      const snapped = snapPrice(clampedTp, curProf.tickSize, curProf.decimals);
+      if (!Number.isFinite(snapped) || snapped <= 0) return;
+      orderTp = snapped;
       tpDirty = true;
       tpInput.value = String(orderTp);
       updateOrderCalculator();
@@ -1995,7 +2176,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
   }
 
   function renderPositionsTab() {
-    const opens = getOpenTrades();
+    const opens = getVisibleOpenTrades();
     if (opens.length === 0) {
       sidePanelBody.appendChild(
         h(
@@ -2048,8 +2229,18 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
     );
 
     for (const t of opens) {
+      const sym = t.symbol || activeSession.symbol;
       const upnl = calcTradePnl(t.side, t.entryPrice, bar.close, t.quantity, prof.multiplier);
-      const ur = calcRealizedR(t.side, t.entryPrice, bar.close, t.stopLoss, t.quantity, prof.multiplier);
+      const hasRisk = hasTradeInitialRisk(t);
+      const ur = calcRealizedR(
+        t.side,
+        t.entryPrice,
+        bar.close,
+        t.initialStopLoss ?? t.stopLoss,
+        t.quantity,
+        prof.multiplier,
+        t.initialRisk,
+      );
       sidePanelBody.appendChild(
         h(
           'div',
@@ -2061,7 +2252,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
               'div',
               { className: 'flex items-center gap-2' },
               h('span', { className: t.side === 'Long' ? 'tz-pill-long' : 'tz-pill-short' }, t.side),
-              h('strong', { className: 'text-xs' }, `${activeSession.symbol} × ${t.quantity}`),
+              h('strong', { className: 'text-xs' }, `${sym} × ${t.quantity}`),
             ),
             h(
               'span',
@@ -2075,15 +2266,15 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
           h(
             'div',
             { className: 'grid-cols-2', style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px', fontSize: '11px' } },
-            h('div', { className: 'text-muted' }, 'Entry: ', h('span', { className: 'font-mono text-primary' }, formatPrice(t.entryPrice, activeSession.symbol))),
-            h('div', { className: 'text-muted' }, 'Mark: ', h('span', { className: 'font-mono text-primary' }, formatPrice(bar.close, activeSession.symbol))),
-            h('div', { className: 'text-muted' }, 'SL: ', h('span', { className: 'font-mono', style: { color: 'var(--loss-strong)' } }, t.stopLoss ? formatPrice(t.stopLoss, activeSession.symbol) : '—')),
-            h('div', { className: 'text-muted' }, 'TP: ', h('span', { className: 'font-mono', style: { color: 'var(--profit-strong)' } }, t.takeProfit ? formatPrice(t.takeProfit, activeSession.symbol) : '—')),
+            h('div', { className: 'text-muted' }, 'Entry: ', h('span', { className: 'font-mono text-primary' }, formatPrice(t.entryPrice, sym))),
+            h('div', { className: 'text-muted' }, 'Mark: ', h('span', { className: 'font-mono text-primary' }, formatPrice(bar.close, sym))),
+            h('div', { className: 'text-muted' }, 'SL: ', h('span', { className: 'font-mono', style: { color: 'var(--loss-strong)' } }, t.stopLoss ? formatPrice(t.stopLoss, sym) : '—')),
+            h('div', { className: 'text-muted' }, 'TP: ', h('span', { className: 'font-mono', style: { color: 'var(--profit-strong)' } }, t.takeProfit ? formatPrice(t.takeProfit, sym) : '—')),
           ),
           h(
             'div',
             { className: 'flex items-center justify-between text-2xs text-muted' },
-            h('span', null, `Unrealized R: ${t.stopLoss ? formatR(ur) : 'N/A'}`),
+            h('span', null, `Unrealized R: ${hasRisk ? formatR(ur) : 'N/A'}`),
             h('span', { className: 'font-mono' }, formatBarTimestamp(t.entryTime, activeSession.timeframe)),
           ),
           h(
@@ -2156,7 +2347,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
               className: 'font-mono text-xs font-bold',
               style: { color: stats.avgR >= 0 ? 'var(--profit-strong)' : 'var(--loss-strong)' },
             },
-            stats.closed.length ? formatR(stats.avgR) : '—',
+            stats.riskTradeCount > 0 ? formatR(stats.avgR) : '—',
           ),
         ),
       ),
@@ -2208,12 +2399,13 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
     const tableWrap = h('div', { className: 'tz-table-wrap', style: { borderRadius: 'var(--radius-md)' } });
     const tbody = h('tbody');
     for (const t of [...stats.closed].reverse()) {
+      const sym = t.symbol || activeSession.symbol;
       tbody.appendChild(
         h(
           'tr',
           { title: t.notes ?? '' },
           h('td', null, h('span', { className: t.side === 'Long' ? 'tz-pill-long' : 'tz-pill-short' }, t.side === 'Long' ? 'L' : 'S')),
-          h('td', { className: 'font-mono text-2xs' }, `${formatPrice(t.entryPrice, activeSession.symbol)} → ${t.exitPrice ? formatPrice(t.exitPrice, activeSession.symbol) : '—'}`),
+          h('td', { className: 'font-mono text-2xs' }, `${formatPrice(t.entryPrice, sym)} → ${t.exitPrice ? formatPrice(t.exitPrice, sym) : '—'}`),
           h(
             'td',
             {
@@ -2270,7 +2462,8 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
       ),
     );
 
-    const allSessions = getState().backtestSessions;
+    const storeSessions = getState().backtestSessions;
+    const allSessions = storeSessions.length > 0 ? storeSessions : [activeSession];
     for (const s of allSessions) {
       const isCurrent = s.id === activeSession.id;
       const src = isCurrent ? activeSession : s;
@@ -2455,7 +2648,12 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
 
   function play() {
     if (playing) return;
-    if (cursor >= bars.length) cursor = MIN_CURSOR;
+    if (cursor >= bars.length) {
+      cursor = MIN_CURSOR;
+      chart?.setVisibleCount(cursor);
+      syncChartOverlays();
+      refreshLivePanelValues();
+    }
     playing = true;
     const interval = SPEED_INTERVAL_MS[speed] ?? 650;
     playTimer = setInterval(tickAdvance, interval);
@@ -2509,32 +2707,83 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
   function stepBack() {
     pause();
     if (cursor > MIN_CURSOR) {
-      cursor -= 1;
-      chart?.setVisibleCount(cursor);
-      syncChartOverlays();
-      updateHUD();
-      updateTransport();
-      refreshLivePanelValues();
-      persistSessionToStore(false);
+      jumpToCursor(cursor - 1);
     }
   }
 
   function jumpToCursor(next: number) {
     const clamped = Math.max(MIN_CURSOR, Math.min(bars.length, Math.round(next)));
     if (clamped === cursor) return;
-    cursor = clamped;
+
+    const prevCursor = cursor;
+    let triggeredAny = false;
+
+    if (clamped < prevCursor) {
+      const targetTime = bars[clamped - 1]?.time ?? 0;
+      const hasFutureTrades = activeSession.trades.some(
+        (t) => t.entryTime > targetTime || (t.exitTime !== undefined && t.exitTime > targetTime),
+      );
+      if (hasFutureTrades) {
+        const confirmed = window.confirm(
+          'Jumping backward past existing trade timestamps may hide future entries and exits during replay. Continue?',
+        );
+        if (!confirmed) {
+          scrubber.value = String(prevCursor);
+          return;
+        }
+      }
+      cursor = clamped;
+    } else {
+      for (let i = prevCursor; i < clamped; i += 1) {
+        if (bars[i] && evaluateTriggersOnBar(bars[i], { deferSideEffects: true })) {
+          triggeredAny = true;
+        }
+      }
+      cursor = clamped;
+      if (triggeredAny) {
+        activeSession.currentBalance = computeStats(activeSession, activeSession.trades).balance;
+      }
+    }
+
     chart?.setVisibleCount(cursor);
     syncChartOverlays();
+    syncSideTabButtons();
     updateHUD();
     updateTransport();
-    refreshLivePanelValues();
-    if (!playing) persistSessionToStore(false);
+    if (triggeredAny && (rightTab === 'positions' || rightTab === 'trades' || rightTab === 'sessions')) {
+      renderSidePanelContent();
+    } else {
+      refreshLivePanelValues();
+    }
+    if (!playing || triggeredAny) persistSessionToStore(false);
   }
 
   function switchSymbol(nextSymbol: string) {
+    if (nextSymbol === activeSession.symbol) return;
     pause();
+    const currentDrawings = chart ? chart.getDrawings() : activeSession.drawings;
+    const hasTrades = activeSession.trades.length > 0;
+    const hasDrawings = currentDrawings.length > 0;
+    if (hasTrades || hasDrawings) {
+      const parts: string[] = [];
+      if (hasTrades) parts.push(`reset ${activeSession.trades.length} trade${activeSession.trades.length > 1 ? 's' : ''}`);
+      if (hasDrawings) parts.push(`clear ${currentDrawings.length} drawing${currentDrawings.length > 1 ? 's' : ''}`);
+      const confirmed = window.confirm(
+        `Switching symbol from ${activeSession.symbol} to ${nextSymbol} will ${parts.join(' and ')} on this session. Continue?`,
+      );
+      if (!confirmed) {
+        symbolSelect.value = activeSession.symbol;
+        return;
+      }
+      activeSession.trades = [];
+      activeSession.currentBalance = activeSession.initialBalance;
+      activeSession.drawings = [];
+      chart?.clearDrawings();
+    }
     activeSession.symbol = nextSymbol;
     activeSession.assetClass = inferAssetClass(nextSymbol);
+    ensureSymbolOption(nextSymbol);
+    symbolSelect.value = nextSymbol;
     orderQty = defaultQtyForSymbol(nextSymbol);
     slDirty = false;
     tpDirty = false;
@@ -2544,6 +2793,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
     chart?.setBars(bars);
     chart?.setVisibleCount(cursor);
     chart?.resetView();
+    syncSideTabButtons();
     syncChartOverlays();
     updateHUD();
     updateTransport();
@@ -2555,27 +2805,43 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
   function switchTimeframe(tf: Timeframe) {
     if (tf === activeSession.timeframe) return;
     pause();
+    const prevBarTime = getCurrentBar().time;
     activeSession.timeframe = tf;
     for (const [k, b] of tfButtons) b.classList.toggle('active', k === tf);
     slDirty = false;
     tpDirty = false;
-    loadSessionBars(false);
+    loadSessionBars(true);
+    let mappedIdx = -1;
+    for (let i = bars.length - 1; i >= 0; i -= 1) {
+      if (bars[i].time <= prevBarTime) {
+        mappedIdx = i + 1;
+        break;
+      }
+    }
+    cursor = mappedIdx >= 0 ? Math.max(MIN_CURSOR, Math.min(bars.length, mappedIdx)) : MIN_CURSOR;
+    suggestDefaultSlTp(true);
     const prof = getProfile();
     chart?.setSymbol(activeSession.symbol, tf, prof.decimals);
     chart?.setBars(bars);
     chart?.setVisibleCount(cursor);
     chart?.resetView();
+    syncSideTabButtons();
     syncChartOverlays();
     updateHUD();
     updateTransport();
-    refreshLivePanelValues();
+    if (rightTab === 'sessions' || rightTab === 'trades') {
+      renderSidePanelContent();
+    } else {
+      refreshLivePanelValues();
+    }
     populateSessionSelect();
     persistSessionToStore(false);
   }
 
-  function switchSession(sessionId: string) {
+  function switchSession(sessionId: string, opts?: { persist?: boolean }) {
+    const persist = opts?.persist ?? true;
     pause();
-    persistSessionToStore(false);
+    if (persist) persistSessionToStore(false);
     const next = getState().backtestSessions.find((s) => s.id === sessionId);
     if (!next) return;
     activeSession = {
@@ -2592,6 +2858,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
     tpDirty = false;
     loadSessionBars(false);
 
+    ensureSymbolOption(activeSession.symbol);
     symbolSelect.value = activeSession.symbol;
     for (const [k, b] of tfButtons) b.classList.toggle('active', k === activeSession.timeframe);
     syncIndicatorCount();
@@ -2620,6 +2887,9 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
       activeSession.currentBarIndex = Math.min(80, Math.max(MIN_CURSOR, Math.floor(bars.length * 0.28)));
       activeSession.status = 'Paused';
       cursor = activeSession.currentBarIndex;
+      slDirty = false;
+      tpDirty = false;
+      suggestDefaultSlTp(true);
       chart?.setVisibleCount(cursor);
       chart?.resetView();
       syncChartOverlays();
@@ -2633,15 +2903,23 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
         (s) => {
           const foundSession = s.backtestSessions.find((x) => x.id === sessionId);
           if (foundSession) {
+            const sessBarCount =
+              foundSession.barCount ?? sessionBarCountCache.get(foundSession.id) ?? DEFAULT_BAR_COUNT;
             foundSession.trades = [];
             foundSession.currentBalance = foundSession.initialBalance;
-            foundSession.currentBarIndex = 80;
+            foundSession.currentBarIndex = Math.min(
+              80,
+              Math.max(MIN_CURSOR, Math.floor(sessBarCount * 0.28)),
+            );
             foundSession.status = 'Paused';
             foundSession.updatedAt = new Date().toISOString();
           }
         },
         { skipNotify: true },
       );
+      if (rightTab === 'sessions') {
+        renderSidePanelContent();
+      }
     }
     toast('Session reset to starting balance', 'success', 2400);
   }
@@ -2660,9 +2938,10 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
       },
       { skipNotify: true },
     );
+    sessionBarCountCache.delete(sessionId);
     const remaining = getState().backtestSessions;
     if (sessionId === activeSession.id && remaining.length > 0) {
-      switchSession(remaining[0].id);
+      switchSession(remaining[0].id, { persist: false });
     } else {
       populateSessionSelect();
       renderSidePanelContent();
@@ -2672,6 +2951,10 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
 
   function openNewSessionModal() {
     pause();
+    if (activeModalHandle) {
+      activeModalHandle.close();
+      activeModalHandle = null;
+    }
     const nameInput = h('input', {
       type: 'text',
       className: 'tz-input',
@@ -2724,6 +3007,9 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
       title: 'Create New Backtest Session',
       subtitle: 'Zero-lookahead simulated environment isolated from your live journal P&L.',
       size: 'md',
+      onClose: () => {
+        if (activeModalHandle === handle) activeModalHandle = null;
+      },
       body: h(
         'div',
         { className: 'flex-col gap-3' },
@@ -2757,6 +3043,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
             type: 'button',
             className: 'tz-btn tz-btn-primary',
             onClick: () => {
+              if (destroyed) return;
               const name = nameInput.value.trim() || `${symSelect.value} ${tfSelect.value} Session`;
               const initBal = Math.max(1000, Number(balanceInput.value) || 50000);
               const count = Number(barCountInput.value) || 300;
@@ -2772,6 +3059,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
                 initialBalance: initBal,
                 currentBalance: initBal,
                 currentBarIndex: startIdx,
+                barCount: count,
                 speed: 1,
                 trades: [],
                 indicators: [
@@ -2800,6 +3088,7 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
         ),
       ),
     });
+    activeModalHandle = handle;
   }
 
   /* ------------------------- Mount Chart & Events ------------------------- */
@@ -2836,12 +3125,16 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
   document.addEventListener('click', onDocClick);
 
   const onKeyDown = (e: KeyboardEvent) => {
-    const tag = (e.target as HTMLElement | null)?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable) {
+    const targetEl = e.target as HTMLElement | null;
+    const tag = targetEl?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) {
       return;
     }
     if (document.querySelector('.tz-modal-backdrop')) return;
     if (e.code === 'Space') {
+      if (tag === 'BUTTON' || tag === 'A' || targetEl?.closest('button, a, [role="button"]')) {
+        return;
+      }
       e.preventDefault();
       togglePlay();
     } else if (e.key === 'ArrowRight') {
@@ -2868,6 +3161,10 @@ export function renderBacktestingPage(container: HTMLElement): (() => void) | vo
   // Cleanup on route leave / unmount
   return () => {
     destroyed = true;
+    if (activeModalHandle) {
+      activeModalHandle.close();
+      activeModalHandle = null;
+    }
     if (playTimer) {
       clearInterval(playTimer);
       playTimer = null;

@@ -5,6 +5,7 @@ import type {
   CrossTabCell,
   CrossTabMetric,
   CrossTabResult,
+  CurrencyCode,
   DailyAggregate,
   DailyJournalEntry,
   DashboardMetrics,
@@ -26,10 +27,18 @@ import type {
   ZellaAIResponse,
   ZellaScore,
 } from '../types/trading';
-import { formatCurrency, formatDuration, formatPercent, formatR, toDateKey } from './formatters';
+import {
+  formatCurrency,
+  formatDuration,
+  formatPercent,
+  formatProfitFactor,
+  formatR,
+  toDateKey,
+} from './formatters';
 
 function round2(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
+  const result = Math.round((n + Number.EPSILON) * 100) / 100;
+  return result === 0 ? 0 : result;
 }
 
 function clamp(n: number, min: number, max: number): number {
@@ -65,23 +74,122 @@ function shiftDateKey(dateKey: string, deltaDays: number): string {
   return `${yy}-${mm}-${dd}`;
 }
 
+const NY_PARTS_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  weekday: 'short',
+  hourCycle: 'h23',
+});
+
+const WEEKDAY_SHORT_TO_INDEX: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+interface NYDateParts {
+  year: number;
+  month: number; // 1..12
+  day: number; // 1..31
+  hour: number; // 0..23
+  minute: number; // 0..59
+  dayOfWeek: number; // 0=Sun..6=Sat
+  dateKey: string; // YYYY-MM-DD
+  timeStr: string; // HH:MM
+}
+
+function parseTimestampMs(iso: string): number {
+  if (!iso) return NaN;
+  const ts = new Date(iso).getTime();
+  return Number.isFinite(ts) ? ts : NaN;
+}
+
+function getNYDateParts(isoOrDate: string): NYDateParts | null {
+  if (!isoOrDate) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(isoOrDate)) {
+    const [y, m, day] = isoOrDate.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, day, 12, 0, 0));
+    if (Number.isNaN(dt.getTime())) return null;
+    return {
+      year: y,
+      month: m,
+      day,
+      hour: 12,
+      minute: 0,
+      dayOfWeek: dt.getUTCDay(),
+      dateKey: isoOrDate,
+      timeStr: '12:00',
+    };
+  }
+  const d = new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = NY_PARTS_FORMATTER.formatToParts(d);
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  let hour = 0;
+  let minute = 0;
+  let dayOfWeek = 0;
+  for (const part of parts) {
+    switch (part.type) {
+      case 'year':
+        year = Number(part.value);
+        break;
+      case 'month':
+        month = Number(part.value);
+        break;
+      case 'day':
+        day = Number(part.value);
+        break;
+      case 'hour':
+        hour = Number(part.value);
+        if (hour === 24) hour = 0;
+        break;
+      case 'minute':
+        minute = Number(part.value);
+        break;
+      case 'weekday':
+        dayOfWeek = WEEKDAY_SHORT_TO_INDEX[part.value] ?? 0;
+        break;
+    }
+  }
+  const dateKey = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  const timeStr = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  return { year, month, day, hour, minute, dayOfWeek, dateKey, timeStr };
+}
+
+function toNYDateKey(isoOrDate: string): string {
+  if (!isoOrDate) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(isoOrDate)) return isoOrDate;
+  const parts = getNYDateParts(isoOrDate);
+  return parts ? parts.dateKey : toDateKey(isoOrDate);
+}
+
 function getLatestReferenceDate(trades: Trade[]): string {
-  const today = toDateKey(new Date().toISOString());
+  const today = toNYDateKey(new Date().toISOString());
   let latest = today;
   for (const t of trades) {
-    const dk = toDateKey(t.closeTime ?? t.openTime);
+    const dk = toNYDateKey(t.closeTime || t.openTime);
     if (dk > latest) latest = dk;
   }
   return latest;
 }
 
 /**
- * Resolves market session using ET (UTC-5 standard time).
+ * Resolves market session using America/New_York (DST-aware EST/EDT).
  */
 export function getMarketSession(isoTimestamp: string): MarketSession {
-  const d = new Date(isoTimestamp);
-  if (Number.isNaN(d.getTime())) return 'NY Open';
-  const etTotalMinutes = (((d.getUTCHours() - 5) + 24) % 24) * 60 + d.getUTCMinutes();
+  const parts = getNYDateParts(isoTimestamp);
+  if (!parts) return 'NY Open';
+  const etTotalMinutes = parts.hour * 60 + parts.minute;
   if (etTotalMinutes >= 18 * 60 || etTotalMinutes < 3 * 60) return 'Asian';
   if (etTotalMinutes >= 3 * 60 && etTotalMinutes < 9 * 60 + 30) return 'London';
   if (etTotalMinutes >= 9 * 60 + 30 && etTotalMinutes < 11 * 60 + 30) return 'NY Open';
@@ -148,7 +256,7 @@ export function filterTrades(
     }
     if (filters.minRating !== undefined && t.rating < filters.minRating) return false;
 
-    const dk = toDateKey(t.closeTime ?? t.openTime);
+    const dk = toNYDateKey(t.closeTime || t.openTime);
     if (bounds.start && dk < bounds.start) return false;
     if (bounds.end && dk > bounds.end) return false;
 
@@ -174,6 +282,7 @@ export function filterTrades(
 }
 
 function piecewiseScore(val: number, points: [number, number][]): number {
+  if (!Number.isFinite(val)) return 0;
   if (val <= points[0][0]) return points[0][1];
   for (let i = 1; i < points.length; i += 1) {
     const [x0, y0] = points[i - 1];
@@ -265,8 +374,11 @@ function computeZellaScore(params: {
   );
 
   // Official consistency score: 0 if avg daily profit < 0, else max(0, 100 - StdDev(DailyProfit)/TotalProfit * 100)
-  let consistencyScore = 50;
-  if (params.dailyPnls.length >= 2) {
+  let consistencyScore = 0;
+  if (params.dailyPnls.length === 1) {
+    const totalProfit = params.dailyPnls[0];
+    consistencyScore = totalProfit <= 0 ? 0 : 50;
+  } else if (params.dailyPnls.length >= 2) {
     const avgDaily = mean(params.dailyPnls);
     const totalProfit = params.dailyPnls.reduce((a, b) => a + b, 0);
     if (avgDaily < 0 || totalProfit <= 0) {
@@ -321,18 +433,28 @@ function getClosedSorted(trades: Trade[]): Trade[] {
   return trades
     .filter((t) => t.status !== 'Open')
     .sort((a, b) => {
-      const ta = new Date(a.closeTime ?? a.openTime).getTime();
-      const tb = new Date(b.closeTime ?? b.openTime).getTime();
-      return ta - tb;
+      const ta = parseTimestampMs(a.closeTime || a.openTime);
+      const tb = parseTimestampMs(b.closeTime || b.openTime);
+      const aValid = Number.isFinite(ta);
+      const bValid = Number.isFinite(tb);
+      if (aValid && bValid && ta !== tb) return ta - tb;
+      if (aValid !== bValid) return aValid ? -1 : 1;
+      const oa = parseTimestampMs(a.openTime);
+      const ob = parseTimestampMs(b.openTime);
+      if (Number.isFinite(oa) && Number.isFinite(ob) && oa !== ob) return oa - ob;
+      return a.id.localeCompare(b.id);
     });
 }
 
-export function groupByDate(trades: Trade[], initialBalance = 100000): DailyAggregate[] {
+export function groupByDate(
+  trades: Trade[],
+  initialBalance = 100000,
+): (DailyAggregate & { totalSwap: number })[] {
   const closed = getClosedSorted(trades);
   const byDay = new Map<string, Trade[]>();
 
   for (const t of closed) {
-    const dk = toDateKey(t.closeTime ?? t.openTime);
+    const dk = toNYDateKey(t.closeTime || t.openTime);
     const list = byDay.get(dk);
     if (list) list.push(t);
     else byDay.set(dk, [t]);
@@ -341,7 +463,7 @@ export function groupByDate(trades: Trade[], initialBalance = 100000): DailyAggr
   const sortedDates = [...byDay.keys()].sort();
   let cumulativePnl = 0;
   let peakEquity = initialBalance;
-  const result: DailyAggregate[] = [];
+  const result: (DailyAggregate & { totalSwap: number })[] = [];
 
   for (const date of sortedDates) {
     const dayTrades = byDay.get(date)!;
@@ -354,6 +476,7 @@ export function groupByDate(trades: Trade[], initialBalance = 100000): DailyAggr
     let breakevenCount = 0;
     let totalR = 0;
     let totalCommissions = 0;
+    let totalSwap = 0;
     let totalVolume = 0;
     let intradayRunning = 0;
     const intradayCurve = [];
@@ -361,51 +484,49 @@ export function groupByDate(trades: Trade[], initialBalance = 100000): DailyAggr
     for (const t of dayTrades) {
       netPnl += t.netPnl;
       grossPnl += t.grossPnl;
+      if (t.netPnl > 0) grossProfit += t.netPnl;
+      else if (t.netPnl < 0) grossLoss += Math.abs(t.netPnl);
+
       if (t.status === 'Win') {
         winCount += 1;
-        grossProfit += Math.max(0, t.netPnl);
       } else if (t.status === 'Loss') {
         lossCount += 1;
-        grossLoss += Math.abs(Math.min(0, t.netPnl));
       } else {
         breakevenCount += 1;
-        if (t.netPnl > 0) grossProfit += t.netPnl;
-        else if (t.netPnl < 0) grossLoss += Math.abs(t.netPnl);
       }
       totalR += t.realizedR;
       totalCommissions += t.commissions + t.fees;
+      totalSwap += t.swap || 0;
       totalVolume += t.quantity;
-      intradayRunning = round2(intradayRunning + t.netPnl);
-      const iso = t.closeTime ?? t.openTime;
-      const d = new Date(iso);
-      const et = new Date(d.getTime() - 5 * 3600 * 1000);
-      const timeStr = `${String(et.getUTCHours()).padStart(2, '0')}:${String(et.getUTCMinutes()).padStart(2, '0')}`;
+      intradayRunning += t.netPnl;
+      const iso = t.closeTime || t.openTime;
+      const nyParts = getNYDateParts(iso);
+      const timeStr = nyParts ? nyParts.timeStr : '00:00';
       intradayCurve.push({
         time: timeStr,
         isoTime: iso,
-        pnl: intradayRunning,
+        pnl: round2(intradayRunning),
         tradeId: t.id,
         symbol: t.symbol,
       });
     }
 
-    netPnl = round2(netPnl);
-    cumulativePnl = round2(cumulativePnl + netPnl);
-    const equity = round2(initialBalance + cumulativePnl);
+    cumulativePnl += netPnl;
+    const equity = initialBalance + cumulativePnl;
     if (equity > peakEquity) peakEquity = equity;
-    const drawdown = round2(Math.max(0, peakEquity - equity));
-    const drawdownPct = peakEquity > 0 ? round2((drawdown / peakEquity) * 100) : 0;
+    const drawdown = Math.max(0, peakEquity - equity);
+    const drawdownPct = peakEquity > 0 ? (drawdown / peakEquity) * 100 : drawdown > 0 ? 100 : 0;
 
     result.push({
       date,
-      netPnl,
+      netPnl: round2(netPnl),
       grossPnl: round2(grossPnl),
       grossProfit: round2(grossProfit),
       grossLoss: round2(grossLoss),
-      cumulativePnl,
-      equity,
-      drawdown,
-      drawdownPct,
+      cumulativePnl: round2(cumulativePnl),
+      equity: round2(equity),
+      drawdown: round2(drawdown),
+      drawdownPct: round2(drawdownPct),
       tradeCount: dayTrades.length,
       winCount,
       lossCount,
@@ -413,6 +534,7 @@ export function groupByDate(trades: Trade[], initialBalance = 100000): DailyAggr
       winRate: dayTrades.length > 0 ? round2((winCount / dayTrades.length) * 100) : 0,
       totalR: round2(totalR),
       totalCommissions: round2(totalCommissions),
+      totalSwap: round2(totalSwap),
       totalVolume: round2(totalVolume),
       trades: dayTrades,
       intradayCurve,
@@ -433,6 +555,8 @@ export function computeDashboardMetrics(
   let grossPnl = 0;
   let grossProfit = 0;
   let grossLoss = 0;
+  let winPnlSum = 0;
+  let lossPnlSum = 0;
   let totalCommissions = 0;
   let totalFees = 0;
   let totalSwap = 0;
@@ -466,7 +590,7 @@ export function computeDashboardMetrics(
     grossPnl += t.grossPnl;
     totalCommissions += t.commissions;
     totalFees += t.fees;
-    totalSwap += t.swap;
+    totalSwap += t.swap || 0;
     totalHold += t.durationMinutes;
     totalR += t.realizedR;
     rValues.push(t.realizedR);
@@ -474,9 +598,12 @@ export function computeDashboardMetrics(
     totalZellaScale += t.zellaScale;
     totalMoneyLeft += Math.max(0, t.bestExitPnl - t.netPnl);
 
+    if (t.netPnl > 0) grossProfit += t.netPnl;
+    else if (t.netPnl < 0) grossLoss += Math.abs(t.netPnl);
+
     if (t.status === 'Win') {
       winningTrades += 1;
-      grossProfit += Math.max(0, t.netPnl);
+      winPnlSum += t.netPnl;
       winHold += t.durationMinutes;
       if (t.netPnl > largestWin) largestWin = t.netPnl;
       runWin += 1;
@@ -485,7 +612,7 @@ export function computeDashboardMetrics(
       currentStreak = runWin;
     } else if (t.status === 'Loss') {
       losingTrades += 1;
-      grossLoss += Math.abs(Math.min(0, t.netPnl));
+      lossPnlSum += t.netPnl;
       lossHold += t.durationMinutes;
       if (t.netPnl < largestLoss) largestLoss = t.netPnl;
       runLoss += 1;
@@ -494,15 +621,13 @@ export function computeDashboardMetrics(
       currentStreak = -runLoss;
     } else {
       breakevenTrades += 1;
-      if (t.netPnl > 0) grossProfit += t.netPnl;
-      else if (t.netPnl < 0) grossLoss += Math.abs(t.netPnl);
       // Breakeven does not extend or flip streak
     }
 
     runningEquity += t.netPnl;
     if (runningEquity > peakEquity) peakEquity = runningEquity;
     const dd = Math.max(0, peakEquity - runningEquity);
-    const ddPct = peakEquity > 0 ? (dd / peakEquity) * 100 : 0;
+    const ddPct = peakEquity > 0 ? (dd / peakEquity) * 100 : dd > 0 ? 100 : 0;
     if (dd > maxDrawdown) maxDrawdown = dd;
     if (ddPct > maxDrawdownPct) maxDrawdownPct = ddPct;
   }
@@ -514,14 +639,20 @@ export function computeDashboardMetrics(
   const lossRate = totalTrades > 0 ? (losingTrades / totalTrades) * 100 : 0;
   const breakevenRate = totalTrades > 0 ? (breakevenTrades / totalTrades) * 100 : 0;
 
-  const avgWin = winningTrades > 0 ? grossProfit / winningTrades : 0;
-  const avgLoss = losingTrades > 0 ? grossLoss / losingTrades : 0;
-  const avgWinLossRatio = avgLoss > 0 ? avgWin / avgLoss : avgWin > 0 ? 9.99 : 0;
+  const avgWin = winningTrades > 0 ? Math.max(0, winPnlSum / winningTrades) : 0;
+  const avgLoss = losingTrades > 0 ? Math.max(0, -lossPnlSum / losingTrades) : 0;
+  const avgWinLossRatio =
+    avgLoss > 0
+      ? avgWin / avgLoss
+      : losingTrades === 0 && avgWin > 0
+        ? 9.99
+        : 0;
   const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 99.99 : 0;
   const expectancy = totalTrades > 0 ? netPnl / totalTrades : 0;
   const recoveryFactor = maxDrawdown > 0 ? netPnl / maxDrawdown : netPnl > 0 ? 10 : 0;
   const currentDrawdown = Math.max(0, peakEquity - runningEquity);
-  const currentDrawdownPct = peakEquity > 0 ? (currentDrawdown / peakEquity) * 100 : 0;
+  const currentDrawdownPct =
+    peakEquity > 0 ? (currentDrawdown / peakEquity) * 100 : currentDrawdown > 0 ? 100 : 0;
 
   const daily = groupByDate(closed, initialBalance);
   const totalTradingDays = daily.length;
@@ -563,9 +694,29 @@ export function computeDashboardMetrics(
 
   const dayWinRate = totalTradingDays > 0 ? (winningDays / totalTradingDays) * 100 : 0;
   const dailyPnls = daily.map((d) => d.netPnl);
-  const dailyReturns = daily.map((d) => (initialBalance > 0 ? d.netPnl / initialBalance : 0));
-  const retSd = stdDev(dailyReturns);
-  const sharpeApprox = retSd > 0 ? (mean(dailyReturns) / retSd) * Math.sqrt(252) : 0;
+  const dailyReturns: number[] = [];
+  let prevEquity = initialBalance;
+  for (const d of daily) {
+    if (prevEquity > 0) {
+      dailyReturns.push(d.netPnl / prevEquity);
+    }
+    prevEquity += d.netPnl;
+  }
+  let sharpeApprox = 0;
+  if (dailyReturns.length >= 2) {
+    const retSd = stdDev(dailyReturns);
+    if (retSd > 0) {
+      const startMs = Date.parse(`${daily[0].date}T00:00:00Z`);
+      const endMs = Date.parse(`${daily[daily.length - 1].date}T00:00:00Z`);
+      const spanDays =
+        Number.isFinite(startMs) && Number.isFinite(endMs)
+          ? Math.max(1, Math.round((endMs - startMs) / 86400000) + 1)
+          : daily.length;
+      const observedAnnualFreq = clamp((daily.length / spanDays) * 365, 1, 252);
+      const rawSharpe = (mean(dailyReturns) / retSd) * Math.sqrt(observedAnnualFreq);
+      sharpeApprox = Number.isFinite(rawSharpe) ? rawSharpe : 0;
+    }
+  }
   const rSd = stdDev(rValues);
   const avgRealizedR = totalTrades > 0 ? totalR / totalTrades : 0;
   const sqn = rSd > 0 && totalTrades > 1 ? Math.sqrt(Math.min(totalTrades, 100)) * (avgRealizedR / rSd) : 0;
@@ -652,11 +803,12 @@ export function buildCalendarMonth(
   month: number,
   journalEntries: DailyJournalEntry[] = [],
   todayDate?: string,
+  initialBalance = 100000,
 ): CalendarMonthData {
-  const dailyList = groupByDate(trades);
+  const dailyList = groupByDate(trades, initialBalance);
   const dailyMap = new Map(dailyList.map((d) => [d.date, d]));
   const journalMap = new Map(journalEntries.map((j) => [j.date, j]));
-  const today = todayDate ?? toDateKey(new Date().toISOString());
+  const today = todayDate ?? toNYDateKey(new Date().toISOString());
 
   const firstOfMonth = new Date(Date.UTC(year, month, 1));
   const startDow = firstOfMonth.getUTCDay(); // 0=Sun
@@ -760,8 +912,12 @@ export function buildCalendarMonth(
   };
 }
 
-export function buildYearlyCalendar(trades: Trade[], year: number): YearlyHeatmapCell[] {
-  const dailyMap = new Map(groupByDate(trades).map((d) => [d.date, d]));
+export function buildYearlyCalendar(
+  trades: Trade[],
+  year: number,
+  initialBalance = 100000,
+): YearlyHeatmapCell[] {
+  const dailyMap = new Map(groupByDate(trades, initialBalance).map((d) => [d.date, d]));
   const absPnls = [...dailyMap.values()]
     .filter((d) => d.date.startsWith(`${year}-`))
     .map((d) => Math.abs(d.netPnl));
@@ -800,19 +956,34 @@ export function buildYearlyCalendar(trades: Trade[], year: number): YearlyHeatma
   return cells;
 }
 
+function hasMeaningfulJournal(journal?: DailyJournalEntry): boolean {
+  if (!journal) return false;
+  return Boolean(
+    journal.preMarketPlan.trim().length > 0 ||
+      journal.postMarketReview.trim().length > 0 ||
+      journal.lessons.trim().length > 0 ||
+      journal.reviewed ||
+      journal.rulesFollowed.length > 0 ||
+      journal.rulesBroken.length > 0 ||
+      (journal.checklist?.some((c) => c.checked) ?? false),
+  );
+}
+
 export function buildProgressTracker(
   trades: Trade[],
   journalEntries: DailyJournalEntry[],
   playbooks: Playbook[],
   days = 90,
   anchorDate?: string,
+  initialBalance = 100000,
 ): ProgressTrackerSummary {
   const endKey = anchorDate ?? getLatestReferenceDate(trades);
-  const dailyMap = new Map(groupByDate(trades).map((d) => [d.date, d]));
+  const dailyMap = new Map(groupByDate(trades, initialBalance).map((d) => [d.date, d]));
   const journalMap = new Map(journalEntries.map((j) => [j.date, j]));
   const validPlaybookIds = new Set(playbooks.map((p) => p.id));
 
   const items: ProgressTrackerDay[] = [];
+  const activeFlags: boolean[] = [];
   let currentStreak = 0;
   let longestStreak = 0;
   let runStreak = 0;
@@ -826,7 +997,8 @@ export function buildProgressTracker(
     const agg = dailyMap.get(date);
     const journal = journalMap.get(date);
 
-    const hasActivity = Boolean(agg || journal);
+    const hasActivity = Boolean(agg || hasMeaningfulJournal(journal));
+    activeFlags.push(hasActivity);
     const tradeCount = agg?.tradeCount ?? 0;
     const tradesWithoutMistakes = agg
       ? agg.trades.filter((t) => t.mistakes.length === 0).length
@@ -835,11 +1007,13 @@ export function buildProgressTracker(
       ? agg.trades.filter((t) => t.playbookId && validPlaybookIds.has(t.playbookId)).length
       : 0;
 
-    const noMistakes = tradeCount > 0 ? tradesWithoutMistakes === tradeCount : true;
+    const noMistakes = tradeCount > 0 ? tradesWithoutMistakes === tradeCount : false;
     const journalDone = Boolean(
       journal && (journal.preMarketPlan.trim().length > 0 || journal.postMarketReview.trim().length > 0),
     );
-    const reviewed = Boolean(journal?.reviewed || (agg && agg.trades.every((t) => t.reviewed)));
+    const reviewed = Boolean(
+      journal?.reviewed || (agg && agg.trades.length > 0 && agg.trades.every((t) => t.reviewed)),
+    );
 
     let rulesAdherencePct = 0;
     if (journal && journal.rulesFollowed.length + journal.rulesBroken.length > 0) {
@@ -860,7 +1034,11 @@ export function buildProgressTracker(
         clamp(
           (journalDone ? 25 : 0) +
             (reviewed ? 20 : 0) +
-            (noMistakes ? 25 : (tradesWithoutMistakes / Math.max(1, tradeCount)) * 25) +
+            (tradeCount > 0
+              ? noMistakes
+                ? 25
+                : (tradesWithoutMistakes / tradeCount) * 25
+              : 0) +
             rulesAdherencePct * 0.3,
           0,
           100,
@@ -892,11 +1070,10 @@ export function buildProgressTracker(
     });
   }
 
-  // Compute current active streak backwards over active days
+  // Compute current active streak backwards over active days using the same hasActivity criterion
   for (let i = items.length - 1; i >= 0; i -= 1) {
-    const day = items[i];
-    if (day.tradeCount === 0 && !day.journalDone) continue;
-    if (day.metTarget) currentStreak += 1;
+    if (!activeFlags[i]) continue;
+    if (items[i].metTarget) currentStreak += 1;
     else break;
   }
 
@@ -921,22 +1098,24 @@ function getDimensionBuckets(
   accountMap: Map<string, string>,
   playbookMap: Map<string, string>,
 ): { key: string; label: string; sortOrder?: number }[] {
-  const openDt = new Date(trade.openTime);
-  const etDt = new Date(openDt.getTime() - 5 * 3600 * 1000);
+  const nyParts = getNYDateParts(trade.openTime);
 
   switch (dimension) {
     case 'dayOfWeek': {
-      const dow = etDt.getUTCDay();
+      if (!nyParts) return [{ key: 'unknown', label: 'Unknown Day', sortOrder: 8 }];
+      const dow = nyParts.dayOfWeek;
       return [{ key: String(dow), label: WEEKDAYS[dow], sortOrder: dow === 0 ? 7 : dow }];
     }
     case 'hourOfDay': {
-      const h = etDt.getUTCHours();
+      if (!nyParts) return [{ key: 'unknown', label: 'Unknown Hour', sortOrder: 24 }];
+      const h = nyParts.hour;
       const label = `${h % 12 === 0 ? 12 : h % 12}:00 ${h >= 12 ? 'PM' : 'AM'}`;
       return [{ key: String(h).padStart(2, '0'), label, sortOrder: h }];
     }
     case 'month': {
-      const y = etDt.getUTCFullYear();
-      const m = etDt.getUTCMonth();
+      if (!nyParts) return [{ key: 'unknown', label: 'Unknown Month', sortOrder: 999999 }];
+      const y = nyParts.year;
+      const m = nyParts.month - 1;
       return [{ key: `${y}-${String(m + 1).padStart(2, '0')}`, label: `${MONTH_NAMES[m]} ${y}`, sortOrder: y * 100 + m }];
     }
     case 'duration': {
@@ -951,12 +1130,15 @@ function getDimensionBuckets(
     }
     case 'volume': {
       const q = trade.quantity;
-      if (q <= 1) return [{ key: '1', label: '1 unit', sortOrder: 1 }];
-      if (q <= 2) return [{ key: '2', label: '2 units', sortOrder: 2 }];
-      if (q <= 5) return [{ key: '3', label: '3–5 units', sortOrder: 3 }];
-      if (q <= 20) return [{ key: '4', label: '6–20 units', sortOrder: 4 }];
-      if (q <= 100) return [{ key: '5', label: '21–100 units', sortOrder: 5 }];
-      return [{ key: '6', label: '100+ units', sortOrder: 6 }];
+      if (q < 0.1) return [{ key: '0.1', label: '<0.1 lots', sortOrder: 1 }];
+      if (q < 0.5) return [{ key: '0.5', label: '0.1–0.5 lots', sortOrder: 2 }];
+      if (q < 1) return [{ key: '0.9', label: '0.5–1 lots', sortOrder: 3 }];
+      if (q <= 1) return [{ key: '1', label: '1 unit', sortOrder: 4 }];
+      if (q <= 2) return [{ key: '2', label: '2 units', sortOrder: 5 }];
+      if (q <= 5) return [{ key: '3', label: '3–5 units', sortOrder: 6 }];
+      if (q <= 20) return [{ key: '4', label: '6–20 units', sortOrder: 7 }];
+      if (q <= 100) return [{ key: '5', label: '21–100 units', sortOrder: 8 }];
+      return [{ key: '6', label: '100+ units', sortOrder: 9 }];
     }
     case 'priceRange': {
       const p = trade.avgEntry;
@@ -982,10 +1164,11 @@ function getDimensionBuckets(
       return [{ key: trade.playbookId || 'none', label }];
     }
     case 'mistake': {
-      if (trade.mistakes.length === 0) {
+      const uniqueMistakes = [...new Set(trade.mistakes)];
+      if (uniqueMistakes.length === 0) {
         return [{ key: '__clean__', label: 'No Mistakes (Clean)' }];
       }
-      return trade.mistakes.map((ms) => ({ key: ms, label: ms }));
+      return uniqueMistakes.map((ms) => ({ key: ms, label: ms }));
     }
     case 'tag': {
       const tags = [...new Set([...trade.tags, ...Object.values(trade.customTags).flat()])];
@@ -1006,9 +1189,20 @@ function getDimensionBuckets(
       return [{ key: String(trade.rating), label: `${trade.rating} ★`, sortOrder: trade.rating }];
     case 'emotion':
       return [{ key: trade.emotion || 'Neutral', label: trade.emotion || 'Neutral' }];
-    case 'optionExpiry':
-      if (!trade.optionDetails) return [{ key: 'non_option', label: 'Non-Option Trades', sortOrder: 99 }];
-      return [{ key: trade.optionDetails.expiration, label: trade.optionDetails.expiration }];
+    case 'optionExpiry': {
+      if (!trade.optionDetails) {
+        return [{ key: 'non_option', label: 'Non-Option Trades', sortOrder: Number.MAX_SAFE_INTEGER }];
+      }
+      const exp = trade.optionDetails.expiration;
+      const parsed = Date.parse(exp);
+      return [
+        {
+          key: exp,
+          label: exp,
+          sortOrder: Number.isFinite(parsed) ? parsed : Number.MAX_SAFE_INTEGER - 1,
+        },
+      ];
+    }
     case 'account': {
       const label = accountMap.get(trade.accountId) ?? trade.accountId;
       return [{ key: trade.accountId, label }];
@@ -1035,10 +1229,12 @@ function summarizeBucket(
   label: string,
   trades: Trade[],
   totalNetPnlAbs: number,
-): ReportRow {
+): ReportRow & { totalSwap: number } {
   let netPnl = 0;
   let grossProfit = 0;
   let grossLoss = 0;
+  let winPnlSum = 0;
+  let lossPnlSum = 0;
   let winCount = 0;
   let lossCount = 0;
   let breakevenCount = 0;
@@ -1046,31 +1242,34 @@ function summarizeBucket(
   let totalHold = 0;
   let totalVolume = 0;
   let totalCommissions = 0;
+  let totalSwap = 0;
   let totalScale = 0;
 
   for (const t of trades) {
     netPnl += t.netPnl;
+    if (t.netPnl > 0) grossProfit += t.netPnl;
+    else if (t.netPnl < 0) grossLoss += Math.abs(t.netPnl);
+
     if (t.status === 'Win') {
       winCount += 1;
-      grossProfit += Math.max(0, t.netPnl);
+      winPnlSum += t.netPnl;
     } else if (t.status === 'Loss') {
       lossCount += 1;
-      grossLoss += Math.abs(Math.min(0, t.netPnl));
+      lossPnlSum += t.netPnl;
     } else {
       breakevenCount += 1;
-      if (t.netPnl > 0) grossProfit += t.netPnl;
-      else if (t.netPnl < 0) grossLoss += Math.abs(t.netPnl);
     }
     totalR += t.realizedR;
     totalHold += t.durationMinutes;
     totalVolume += t.quantity;
     totalCommissions += t.commissions + t.fees;
+    totalSwap += t.swap || 0;
     totalScale += t.zellaScale;
   }
 
   const n = trades.length;
-  const avgWin = winCount > 0 ? grossProfit / winCount : 0;
-  const avgLoss = lossCount > 0 ? grossLoss / lossCount : 0;
+  const avgWin = winCount > 0 ? Math.max(0, winPnlSum / winCount) : 0;
+  const avgLoss = lossCount > 0 ? Math.max(0, -lossPnlSum / lossCount) : 0;
   const pf = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 99.99 : 0;
 
   return {
@@ -1093,6 +1292,7 @@ function summarizeBucket(
     avgHoldMinutes: n > 0 ? round2(totalHold / n) : 0,
     totalVolume: round2(totalVolume),
     totalCommissions: round2(totalCommissions),
+    totalSwap: round2(totalSwap),
     avgExitEfficiency: n > 0 ? round2(totalScale / n) : 0,
     shareOfPnlPct: totalNetPnlAbs > 0 ? round2((netPnl / totalNetPnlAbs) * 100) : 0,
   };
@@ -1103,7 +1303,7 @@ export function computeReportBreakdown(
   dimension: ReportDimension,
   accounts: TradingAccount[] = [],
   playbooks: Playbook[] = [],
-): ReportRow[] {
+): (ReportRow & { totalSwap: number })[] {
   const closed = getClosedSorted(trades);
   const accountMap = new Map(accounts.map((a) => [a.id, a.name]));
   const playbookMap = new Map(playbooks.map((p) => [p.id, p.name]));
@@ -1127,7 +1327,7 @@ export function computeReportBreakdown(
   const hasExplicitOrder = rows.some((r) => r.sortOrder !== undefined);
   rows.sort((a, b) => {
     if (hasExplicitOrder) {
-      return (a.sortOrder ?? 999) - (b.sortOrder ?? 999);
+      return (a.sortOrder ?? Number.MAX_SAFE_INTEGER) - (b.sortOrder ?? Number.MAX_SAFE_INTEGER);
     }
     return b.row.netPnl - a.row.netPnl;
   });
@@ -1195,7 +1395,11 @@ export function computeCrossTab(
   const sortMeta = (entries: [string, { label: string; sortOrder?: number }][]) => {
     const hasOrder = entries.some(([, m]) => m.sortOrder !== undefined);
     return entries
-      .sort((a, b) => (hasOrder ? (a[1].sortOrder ?? 999) - (b[1].sortOrder ?? 999) : a[1].label.localeCompare(b[1].label)))
+      .sort((a, b) =>
+        hasOrder
+          ? (a[1].sortOrder ?? Number.MAX_SAFE_INTEGER) - (b[1].sortOrder ?? Number.MAX_SAFE_INTEGER)
+          : a[1].label.localeCompare(b[1].label),
+      )
       .map(([key, m]) => ({ key, label: m.label }));
   };
 
@@ -1259,7 +1463,7 @@ function buildSideStats(
   sideTrades: Trade[],
   allClosed: Trade[],
   targetStatus: 'Win' | 'Loss' | 'Breakeven',
-): WinLossSideStats {
+): WinLossSideStats & { totalSwap: number } {
   let maxStreak = 0;
   let run = 0;
   for (const t of allClosed) {
@@ -1285,6 +1489,7 @@ function buildSideStats(
       avgMFE: 0,
       avgExitEfficiency: 0,
       avgCommissions: 0,
+      totalSwap: 0,
       maxStreak: 0,
       avgRating: 0,
       avgMistakesPerTrade: 0,
@@ -1293,8 +1498,19 @@ function buildSideStats(
   }
 
   const pnls = sideTrades.map((t) => t.netPnl);
-  const largestPnl =
-    targetStatus === 'Loss' ? Math.min(...pnls) : Math.max(...pnls);
+  let largestPnl = pnls[0];
+  let pnlSum = 0;
+  let totalSwap = 0;
+  for (let i = 0; i < sideTrades.length; i += 1) {
+    const p = pnls[i];
+    pnlSum += p;
+    totalSwap += sideTrades[i].swap || 0;
+    if (targetStatus === 'Loss') {
+      if (p < largestPnl) largestPnl = p;
+    } else if (p > largestPnl) {
+      largestPnl = p;
+    }
+  }
   const daily = groupByDate(sideTrades);
   const extremeDay =
     daily.length > 0
@@ -1307,7 +1523,7 @@ function buildSideStats(
 
   return {
     count: sideTrades.length,
-    totalPnl: round2(pnls.reduce((a, b) => a + b, 0)),
+    totalPnl: round2(pnlSum),
     avgPnl: round2(mean(pnls)),
     medianPnl: round2(median(pnls)),
     largestPnl: round2(largestPnl),
@@ -1318,6 +1534,7 @@ function buildSideStats(
     avgMFE: round2(mean(sideTrades.map((t) => t.mfe))),
     avgExitEfficiency: round2(mean(sideTrades.map((t) => t.zellaScale))),
     avgCommissions: round2(mean(sideTrades.map((t) => t.commissions + t.fees))),
+    totalSwap: round2(totalSwap),
     maxStreak,
     avgRating: round2(mean(sideTrades.map((t) => t.rating))),
     avgMistakesPerTrade: round2(mean(sideTrades.map((t) => t.mistakes.length))),
@@ -1332,22 +1549,48 @@ export function computeWinLossComparison(trades: Trade[]): WinLossComparison {
   const losses = buildSideStats(closed.filter((t) => t.status === 'Loss'), closed, 'Loss');
   const breakevens = buildSideStats(closed.filter((t) => t.status === 'Breakeven'), closed, 'Breakeven');
 
-  const payoffRatio = losses.avgPnl < 0 ? round2(wins.avgPnl / Math.abs(losses.avgPnl)) : 0;
-  const holdTimeRatio = losses.avgHoldMinutes > 0 ? round2(wins.avgHoldMinutes / losses.avgHoldMinutes) : 0;
+  const payoffRatio =
+    losses.avgPnl < 0
+      ? round2(wins.avgPnl / Math.abs(losses.avgPnl))
+      : losses.count === 0 && wins.avgPnl > 0
+        ? 9.99
+        : 0;
+  const holdTimeRatio =
+    losses.avgHoldMinutes > 0
+      ? round2(wins.avgHoldMinutes / losses.avgHoldMinutes)
+      : losses.count === 0 && wins.avgHoldMinutes > 0
+        ? Infinity
+        : 0;
   const riskRewardCapturePct = wins.avgMFE > 0 ? round2((wins.avgPnl / wins.avgMFE) * 100) : 0;
 
   return { wins, losses, breakevens, payoffRatio, holdTimeRatio, riskRewardCapturePct };
 }
 
-export function computePlaybookStats(trades: Trade[], playbookId: string) {
+export function computePlaybookStats(
+  trades: Trade[],
+  playbookId: string,
+  initialBalance = 50000,
+) {
   const pbTrades = trades.filter((t) => t.playbookId === playbookId && t.status !== 'Open');
-  const metrics = computeDashboardMetrics(pbTrades, 50000);
+  const metrics = computeDashboardMetrics(pbTrades, initialBalance);
   const daily = groupByDate(pbTrades, 0);
   return {
     metrics,
     trades: pbTrades,
     equityCurve: daily.map((d) => ({ date: d.date, cumulativePnl: d.cumulativePnl, netPnl: d.netPnl })),
   };
+}
+
+export interface ZellaAIOptions {
+  currency?: CurrencyCode;
+  privacy?: boolean;
+  initialBalance?: number;
+}
+
+function fmtPayoff(ratio: number, losingTrades: number): string {
+  if (!Number.isFinite(ratio)) return '∞';
+  if (losingTrades === 0 && ratio >= 9.99) return '∞';
+  return ratio.toFixed(2);
 }
 
 /**
@@ -1360,10 +1603,19 @@ export function generateZellaAIResponse(
   journalEntries: DailyJournalEntry[] = [],
   playbooks: Playbook[] = [],
   propAccounts: PropFirmAccount[] = [],
+  opts?: ZellaAIOptions,
 ): ZellaAIResponse {
+  const currency: CurrencyCode = opts?.currency ?? 'USD';
+  const privacy = opts?.privacy ?? false;
+  const initialBalance = opts?.initialBalance ?? 100000;
+  const fmtCur = (
+    amount: number,
+    options?: { compact?: boolean; signed?: boolean; decimals?: number },
+  ) => formatCurrency(amount, currency, { ...options, privacy });
+
   const q = query.toLowerCase();
   const closed = getClosedSorted(trades);
-  const metrics = computeDashboardMetrics(closed, 100000);
+  const metrics = computeDashboardMetrics(closed, initialBalance);
   const id = `ai-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
   const generatedAt = new Date().toISOString();
 
@@ -1381,8 +1633,16 @@ export function generateZellaAIResponse(
     };
   }
 
-  // 1. Worst day / time / session
-  if (/worst|best.*(day|time|hour|session)|when do i|time of day|day of week|hour/.test(q)) {
+  const isExecutiveOverview =
+    /executive.*(snapshot|summary|overview|risk)|risk\s*(?:&|and)\s*drawdown\s*snapshot/.test(q);
+
+  // 1. Worst/best day / time / session
+  if (
+    !isExecutiveOverview &&
+    /\b(worst|best)\s+(?:trading\s+)?(day|weekday|time|hour|session|window)\b|\bwhen do i\b|time of day|day of week|\bhour\b/.test(
+      q,
+    )
+  ) {
     const byDow = computeReportBreakdown(closed, 'dayOfWeek', [], playbooks);
     const bySession = computeReportBreakdown(closed, 'session', [], playbooks);
     const byHour = computeReportBreakdown(closed, 'hourOfDay', [], playbooks);
@@ -1402,18 +1662,18 @@ export function generateZellaAIResponse(
       query,
       category: 'time_analysis',
       title: 'Time-of-Day & Weekday Performance Audit',
-      summary: `Your strongest trading day is **${bestDay.label}** (${formatCurrency(bestDay.netPnl, 'USD', { signed: true })} across ${bestDay.trades} trades, ${formatPercent(bestDay.winRate, 1)} win rate). Your biggest leak occurs on **${worstDay.label}** (${formatCurrency(worstDay.netPnl, 'USD', { signed: true })}) and specifically during the **${worstHour.label}** ET window (${formatCurrency(worstHour.netPnl, 'USD', { signed: true })}).`,
+      summary: `Your strongest trading day is **${bestDay.label}** (${fmtCur(bestDay.netPnl, { signed: true })} across ${bestDay.trades} trades, ${formatPercent(bestDay.winRate, 1)} win rate). Your biggest leak occurs on **${worstDay.label}** (${fmtCur(worstDay.netPnl, { signed: true })}) and specifically during the **${worstHour.label}** ET window (${fmtCur(worstHour.netPnl, { signed: true })}).`,
       kpis: [
-        { label: 'Best Day', value: `${bestDay.label.slice(0, 3)} ${formatCurrency(bestDay.netPnl, 'USD', { compact: true, signed: true })}`, tone: 'profit' },
-        { label: 'Worst Day', value: `${worstDay.label.slice(0, 3)} ${formatCurrency(worstDay.netPnl, 'USD', { compact: true, signed: true })}`, tone: 'loss' },
+        { label: 'Best Day', value: `${bestDay.label.slice(0, 3)} ${fmtCur(bestDay.netPnl, { compact: true, signed: true })}`, tone: 'profit' },
+        { label: 'Worst Day', value: `${worstDay.label.slice(0, 3)} ${fmtCur(worstDay.netPnl, { compact: true, signed: true })}`, tone: 'loss' },
         { label: 'Top Session', value: `${bestSession.label} (${bestSession.winRate.toFixed(0)}%)`, tone: 'brand' },
-        { label: 'Worst Hour (ET)', value: `${worstHour.label} (${formatCurrency(worstHour.netPnl, 'USD', { compact: true, signed: true })})`, tone: worstHour.netPnl < 0 ? 'loss' : 'neutral' },
+        { label: 'Worst Hour (ET)', value: `${worstHour.label} (${fmtCur(worstHour.netPnl, { compact: true, signed: true })})`, tone: worstHour.netPnl < 0 ? 'loss' : 'neutral' },
       ],
       insights: [
-        `${bestSession.label} generates ${formatCurrency(bestSession.netPnl, 'USD', { signed: true })} with a ${bestSession.profitFactor.toFixed(2)} profit factor across ${bestSession.trades} trades.`,
+        `${bestSession.label} generates ${fmtCur(bestSession.netPnl, { signed: true })} with a ${formatProfitFactor(bestSession.profitFactor)} profit factor across ${bestSession.trades} trades.`,
         worstHour.netPnl < 0
-          ? `Eliminating trades opened around ${worstHour.label} ET would have improved your net P&L by ${formatCurrency(Math.abs(worstHour.netPnl), 'USD')}.`
-          : `Even your slowest hour (${worstHour.label} ET) remains profitable at ${formatCurrency(worstHour.netPnl, 'USD', { signed: true })}.`,
+          ? `Eliminating trades opened around ${worstHour.label} ET would have improved your net P&L by ${fmtCur(Math.abs(worstHour.netPnl))}.`
+          : `Even your slowest hour (${worstHour.label} ET) remains profitable at ${fmtCur(worstHour.netPnl, { signed: true })}.`,
         `Average holding time on winners is ${formatDuration(metrics.avgWinHoldMinutes)} vs ${formatDuration(metrics.avgLossHoldMinutes)} on losers.`,
       ],
       recommendations: [
@@ -1427,7 +1687,10 @@ export function generateZellaAIResponse(
   }
 
   // 2. Setup / Playbook performance
-  if (/setup|playbook|strategy|most money|best edge|profitable setup/.test(q)) {
+  if (
+    !isExecutiveOverview &&
+    /\bsetups?\b|\bplaybooks?\b|\bstrateg(y|ies)\b|most money|best edge|profitable setup/.test(q)
+  ) {
     const byPb = computeReportBreakdown(closed, 'playbook', [], playbooks);
     const top = byPb[0];
     const bottom = byPb[byPb.length - 1];
@@ -1442,22 +1705,22 @@ export function generateZellaAIResponse(
       query,
       category: 'playbook_analysis',
       title: 'Playbook Edge & Expectancy Breakdown',
-      summary: `**${top.label}** is your undisputed profit engine, delivering ${formatCurrency(top.netPnl, 'USD', { signed: true })} (${formatPercent(top.winRate, 1)} WR, ${top.profitFactor.toFixed(2)} PF, ${formatR(top.avgR)} avg R) across ${top.trades} executions. At the bottom, **${bottom.label}** sits at ${formatCurrency(bottom.netPnl, 'USD', { signed: true })} (${formatPercent(bottom.winRate, 1)} WR).`,
+      summary: `**${top.label}** is your undisputed profit engine, delivering ${fmtCur(top.netPnl, { signed: true })} (${formatPercent(top.winRate, 1)} WR, ${formatProfitFactor(top.profitFactor)} PF, ${formatR(top.avgR)} avg R) across ${top.trades} executions. At the bottom, **${bottom.label}** sits at ${fmtCur(bottom.netPnl, { signed: true })} (${formatPercent(bottom.winRate, 1)} WR).`,
       kpis: [
         { label: 'Top Playbook', value: top.label.slice(0, 18), tone: 'profit' },
-        { label: 'Top Net P&L', value: formatCurrency(top.netPnl, 'USD', { compact: true, signed: true }), tone: 'profit' },
+        { label: 'Top Net P&L', value: fmtCur(top.netPnl, { compact: true, signed: true }), tone: 'profit' },
         { label: 'Top Avg R', value: formatR(top.avgR), tone: 'brand' },
-        { label: 'Weakest Setup', value: formatCurrency(bottom.netPnl, 'USD', { compact: true, signed: true }), tone: bottom.netPnl < 0 ? 'loss' : 'warning' },
+        { label: 'Weakest Setup', value: fmtCur(bottom.netPnl, { compact: true, signed: true }), tone: bottom.netPnl < 0 ? 'loss' : 'warning' },
       ],
       insights: byPb.slice(0, 4).map(
         (r) =>
-          `${r.label}: ${r.trades} trades, ${formatCurrency(r.netPnl, 'USD', { signed: true })}, WR ${r.winRate.toFixed(1)}%, PF ${r.profitFactor.toFixed(2)}, avg ${formatR(r.avgR)}.`,
+          `${r.label}: ${r.trades} trades, ${fmtCur(r.netPnl, { signed: true })}, WR ${r.winRate.toFixed(1)}%, PF ${formatProfitFactor(r.profitFactor)}, avg ${formatR(r.avgR)}.`,
       ),
       recommendations: [
         `Increase allocation by +0.25R solely on **${top.label}** A+ setups during its peak session.`,
         bottom.netPnl < 0
           ? `Pause **${bottom.label}** in live/funded accounts and replay 20 historical samples in Backtesting Studio.`
-          : `Standardize pre-entry checklist rules to push **${bottom.label}** closer to ${top.label}'s ${top.profitFactor.toFixed(2)} PF.`,
+          : `Standardize pre-entry checklist rules to push **${bottom.label}** closer to ${top.label}'s ${formatProfitFactor(top.profitFactor)} PF.`,
       ],
       chartData,
       generatedAt,
@@ -1465,7 +1728,10 @@ export function generateZellaAIResponse(
   }
 
   // 3. Mistakes / leaks cost
-  if (/mistake|cost|leak|error|fomo|moved stop|oversiz/.test(q)) {
+  if (
+    !isExecutiveOverview &&
+    /\bmistakes?\b|\bcost(s|ing)?\b|\bleaks?\b|\berrors?\b|\bfomo\b|moved stop|oversiz/.test(q)
+  ) {
     const byMistake = computeReportBreakdown(closed, 'mistake', [], playbooks);
     const cleanRow = byMistake.find((r) => r.key === '__clean__');
     const errorRows = byMistake.filter((r) => r.key !== '__clean__').sort((a, b) => a.netPnl - b.netPnl);
@@ -1484,21 +1750,21 @@ export function generateZellaAIResponse(
       query,
       category: 'mistakes_leaks',
       title: 'Mistake Cost & Profit Leak Analysis',
-      summary: `Trades tagged with at least one mistake (${mistakeTrades.length} of ${closed.length}, ${((mistakeTrades.length / closed.length) * 100).toFixed(1)}%) produced **${formatCurrency(mistakePnl, 'USD', { signed: true })}**. Meanwhile, clean rule-abiding trades generated **${formatCurrency(cleanRow?.netPnl ?? 0, 'USD', { signed: true })}** (${formatPercent(cleanRow?.winRate ?? 0, 1)} win rate).${worstMistake ? ` Your costliest habit is **${worstMistake.label}** (${formatCurrency(worstMistake.netPnl, 'USD', { signed: true })} across ${worstMistake.trades} trades).` : ''}`,
+      summary: `Trades tagged with at least one mistake (${mistakeTrades.length} of ${closed.length}, ${((mistakeTrades.length / closed.length) * 100).toFixed(1)}%) produced **${fmtCur(mistakePnl, { signed: true })}**. Meanwhile, clean rule-abiding trades generated **${fmtCur(cleanRow?.netPnl ?? 0, { signed: true })}** (${formatPercent(cleanRow?.winRate ?? 0, 1)} win rate).${worstMistake ? ` Your costliest habit is **${worstMistake.label}** (${fmtCur(worstMistake.netPnl, { signed: true })} across ${worstMistake.trades} trades).` : ''}`,
       kpis: [
-        { label: 'Clean Trades P&L', value: formatCurrency(cleanRow?.netPnl ?? 0, 'USD', { compact: true, signed: true }), tone: 'profit' },
-        { label: 'Mistake Trades P&L', value: formatCurrency(mistakePnl, 'USD', { compact: true, signed: true }), tone: mistakePnl < 0 ? 'loss' : 'warning' },
+        { label: 'Clean Trades P&L', value: fmtCur(cleanRow?.netPnl ?? 0, { compact: true, signed: true }), tone: 'profit' },
+        { label: 'Mistake Trades P&L', value: fmtCur(mistakePnl, { compact: true, signed: true }), tone: mistakePnl < 0 ? 'loss' : 'warning' },
         { label: 'Error Frequency', value: `${((mistakeTrades.length / closed.length) * 100).toFixed(1)}%`, tone: 'warning' },
         { label: 'Costliest Mistake', value: worstMistake?.label ?? 'None', tone: 'loss' },
       ],
       insights: errorRows.slice(0, 4).map(
-        (r) => `${r.label}: ${r.trades} occurrences, ${formatCurrency(r.netPnl, 'USD', { signed: true })} total (${formatCurrency(r.avgPnl, 'USD', { signed: true })}/trade, ${r.winRate.toFixed(0)}% WR).`,
+        (r) => `${r.label}: ${r.trades} occurrences, ${fmtCur(r.netPnl, { signed: true })} total (${fmtCur(r.avgPnl, { signed: true })}/trade, ${r.winRate.toFixed(0)}% WR).`,
       ),
       recommendations: [
         worstMistake
-          ? `Make eliminating **${worstMistake.label}** your #1 sprint goal for the next 10 sessions — worth roughly ${formatCurrency(Math.abs(Math.min(0, worstMistake.netPnl)), 'USD')} in preserved equity.`
+          ? `Make eliminating **${worstMistake.label}** your #1 sprint goal for the next 10 sessions — worth roughly ${fmtCur(Math.abs(Math.min(0, worstMistake.netPnl)))} in preserved equity.`
           : 'Continue tagging every execution honestly during end-of-day reviews.',
-        `If you had simply skipped mistake-tagged entries, your net P&L would sit at ${formatCurrency(cleanRow?.netPnl ?? 0, 'USD', { signed: true })}.`,
+        `If you had simply skipped mistake-tagged entries, your net P&L would sit at ${fmtCur(cleanRow?.netPnl ?? 0, { signed: true })}.`,
       ],
       chartData,
       generatedAt,
@@ -1506,22 +1772,48 @@ export function generateZellaAIResponse(
   }
 
   // 4. Revenge trading / tilt / psychology / emotions
-  if (/revenge|tilt|emotion|psych|mindset|calm|fomo|frustrat|anxious/.test(q)) {
+  if (
+    !isExecutiveOverview &&
+    /\brevenge\b|\btilt\b|\bemotion|\bpsych|\bmindset\b|\bcalm\b|\bfomo\b|frustrat|anxious/.test(q)
+  ) {
+    const REVENGE_REENTRY_MINUTES = 25;
     const byEmotion = computeReportBreakdown(closed, 'emotion', [], playbooks);
     const revengeTrades = closed.filter((t) =>
       t.mistakes.some((m) => m.toLowerCase().includes('revenge')) ||
       t.emotion.toLowerCase().includes('tilt') ||
       t.emotion.toLowerCase().includes('frustrat'),
     );
-    // Trades entered within 20 min after a losing trade
+    // Trades entered within REVENGE_REENTRY_MINUTES after the most recent prior losing trade's close
+    const byOpenTime = [...closed].sort((a, b) => {
+      const oa = parseTimestampMs(a.openTime);
+      const ob = parseTimestampMs(b.openTime);
+      if (Number.isFinite(oa) && Number.isFinite(ob) && oa !== ob) return oa - ob;
+      if (Number.isFinite(oa) !== Number.isFinite(ob)) return Number.isFinite(oa) ? -1 : 1;
+      return a.id.localeCompare(b.id);
+    });
+    const lossCloseTimes: number[] = [];
+    for (const t of closed) {
+      if (t.status === 'Loss' && t.closeTime) {
+        const ct = parseTimestampMs(t.closeTime);
+        if (Number.isFinite(ct)) lossCloseTimes.push(ct);
+      }
+    }
+    lossCloseTimes.sort((a, b) => a - b);
+
     let quickAfterLoss = 0;
     let quickAfterLossPnl = 0;
-    for (let i = 1; i < closed.length; i += 1) {
-      const prev = closed[i - 1];
-      const cur = closed[i];
-      if (prev.status === 'Loss' && prev.closeTime) {
-        const gapMin = (new Date(cur.openTime).getTime() - new Date(prev.closeTime).getTime()) / 60000;
-        if (gapMin >= 0 && gapMin <= 25) {
+    let lossIdx = 0;
+    let lastPriorLossClose: number | null = null;
+    for (const cur of byOpenTime) {
+      const openMs = parseTimestampMs(cur.openTime);
+      if (!Number.isFinite(openMs)) continue;
+      while (lossIdx < lossCloseTimes.length && lossCloseTimes[lossIdx] <= openMs) {
+        lastPriorLossClose = lossCloseTimes[lossIdx];
+        lossIdx += 1;
+      }
+      if (lastPriorLossClose !== null) {
+        const gapMin = (openMs - lastPriorLossClose) / 60000;
+        if (gapMin >= 0 && gapMin <= REVENGE_REENTRY_MINUTES) {
           quickAfterLoss += 1;
           quickAfterLossPnl += cur.netPnl;
         }
@@ -1536,18 +1828,18 @@ export function generateZellaAIResponse(
       query,
       category: 'psychology_tilt',
       title: 'Tilt, Emotion & Revenge-Trading Diagnostics',
-      summary: `I detected **${quickAfterLoss} rapid re-entries** opened within 25 minutes of a losing trade, totaling **${formatCurrency(quickAfterLossPnl, 'USD', { signed: true })}**. Emotionally, you peak when feeling **${bestEmo?.label ?? 'Focused'}** (${formatCurrency(bestEmo?.netPnl ?? 0, 'USD', { signed: true })}) and struggle most when **${worstEmo?.label ?? 'Impatient'}** (${formatCurrency(worstEmo?.netPnl ?? 0, 'USD', { signed: true })}).`,
+      summary: `I detected **${quickAfterLoss} rapid re-entries** opened within ${REVENGE_REENTRY_MINUTES} minutes of a losing trade, totaling **${fmtCur(quickAfterLossPnl, { signed: true })}**. Emotionally, you peak when feeling **${bestEmo?.label ?? 'Focused'}** (${fmtCur(bestEmo?.netPnl ?? 0, { signed: true })}) and struggle most when **${worstEmo?.label ?? 'Impatient'}** (${fmtCur(worstEmo?.netPnl ?? 0, { signed: true })}).`,
       kpis: [
         { label: 'Rapid Re-entries', value: String(quickAfterLoss), tone: quickAfterLoss > 5 ? 'loss' : 'warning' },
-        { label: 'Re-entry P&L', value: formatCurrency(quickAfterLossPnl, 'USD', { compact: true, signed: true }), tone: quickAfterLossPnl < 0 ? 'loss' : 'neutral' },
+        { label: 'Re-entry P&L', value: fmtCur(quickAfterLossPnl, { compact: true, signed: true }), tone: quickAfterLossPnl < 0 ? 'loss' : 'neutral' },
         { label: 'Revenge-Tagged', value: String(revengeTrades.length), tone: revengeTrades.length > 0 ? 'loss' : 'profit' },
         { label: 'Peak Mindset', value: bestEmo?.label ?? 'Focused', tone: 'profit' },
       ],
       insights: byEmotion.slice(0, 4).map(
-        (r) => `When **${r.label}** (${r.trades} trades): ${formatCurrency(r.netPnl, 'USD', { signed: true })}, ${r.winRate.toFixed(1)}% WR, avg ${formatR(r.avgR)}.`,
+        (r) => `When **${r.label}** (${r.trades} trades): ${fmtCur(r.netPnl, { signed: true })}, ${r.winRate.toFixed(1)}% WR, avg ${formatR(r.avgR)}.`,
       ),
       recommendations: [
-        'Enforce a mandatory 20-minute screen-lock cooldown after any losing trade exceeding -1R.',
+        `Enforce a mandatory ${REVENGE_REENTRY_MINUTES}-minute screen-lock cooldown after any losing trade exceeding -1R.`,
         'Enable the **Habit Agent** & **Sentiment Agent** to prompt a pre-trade breath check before re-entry.',
       ],
       chartData: byEmotion.map((r) => ({ label: r.label, value: r.netPnl, secondary: r.winRate })),
@@ -1556,14 +1848,30 @@ export function generateZellaAIResponse(
   }
 
   // 5. Prop firm rules / funded status
-  if (/prop|ftmo|topstep|apex|funded|drawdown|consistency|pass/.test(q)) {
+  if (
+    !isExecutiveOverview &&
+    (/\b(prop|ftmo|topstep|apex|fundednext|myfundedfutures|funded|consistency)\b|\bprop\s*firm\b|\bpass(ing)?\b.*(prop|challenge|eval|funded|account|rule)|\bdrawdown\b.*(limit|buffer|rule|prop|challenge|breach|trailing)/.test(
+      q,
+    ))
+  ) {
     const activeProps = propAccounts.length > 0 ? propAccounts : [];
     const lines = activeProps.map((p) => {
-      const targetPct = p.profitTarget > 0 ? Math.min(100, (p.currentProfit / p.profitTarget) * 100) : 100;
+      const targetPct = p.profitTarget > 0 ? clamp((p.currentProfit / p.profitTarget) * 100, 0, 100) : 100;
       const ddUsedPct = p.maxDrawdown > 0 ? (p.currentDrawdown / p.maxDrawdown) * 100 : 0;
-      return `${p.firm} ${p.program} (${p.phase}): ${formatCurrency(p.currentProfit, 'USD', { signed: true })} / ${formatCurrency(p.profitTarget, 'USD')} target (${targetPct.toFixed(0)}%), DD used ${ddUsedPct.toFixed(0)}%, Consistency ${p.consistencyPct.toFixed(1)}% (cap ${p.maxConsistencyPct}%), Days ${p.tradingDaysCompleted}/${p.minTradingDays}.`;
+      const dllUsedPct = p.dailyLossLimit > 0 ? (p.currentDailyLoss / p.dailyLossLimit) * 100 : 0;
+      return `${p.firm} ${p.program} (${p.phase}): ${fmtCur(p.currentProfit, { signed: true })} / ${fmtCur(p.profitTarget)} target (${targetPct.toFixed(0)}%), DD used ${ddUsedPct.toFixed(0)}%, DLL used ${dllUsedPct.toFixed(0)}%, Consistency ${p.consistencyPct.toFixed(1)}% (cap ${p.maxConsistencyPct}%), Days ${p.tradingDaysCompleted}/${p.minTradingDays}.`;
     });
-    const atRisk = activeProps.filter((p) => p.consistencyPct > p.maxConsistencyPct * 0.85 || p.status === 'Warning');
+    const atRisk = activeProps.filter((p) => {
+      const ddUsedPct = p.maxDrawdown > 0 ? (p.currentDrawdown / p.maxDrawdown) * 100 : 0;
+      const dllUsedPct = p.dailyLossLimit > 0 ? (p.currentDailyLoss / p.dailyLossLimit) * 100 : 0;
+      return (
+        p.status === 'Breached' ||
+        p.status === 'Warning' ||
+        ddUsedPct >= 75 ||
+        dllUsedPct >= 75 ||
+        (p.maxConsistencyPct > 0 && p.consistencyPct > p.maxConsistencyPct * 0.85)
+      );
+    });
 
     return {
       id,
@@ -1572,13 +1880,13 @@ export function generateZellaAIResponse(
       title: 'Prop Firm Compliance & Pass Forecast',
       summary:
         activeProps.length > 0
-          ? `Tracking **${activeProps.length} prop firm accounts**. ${atRisk.length > 0 ? `⚠️ **${atRisk.length}** account(s) need attention around consistency or drawdown buffers.` : 'All active accounts remain safely within daily loss and max trailing drawdown limits.'} Your overall realized max drawdown across filtered trades is **${formatCurrency(metrics.maxDrawdown, 'USD')}** (${formatPercent(metrics.maxDrawdownPct, 2)}).`
-          : `No prop accounts linked yet. Across your filtered trades, max drawdown is ${formatCurrency(metrics.maxDrawdown, 'USD')} with a ${metrics.profitFactor.toFixed(2)} profit factor.`,
+          ? `Tracking **${activeProps.length} prop firm accounts**. ${atRisk.length > 0 ? `⚠️ **${atRisk.length}** account(s) need attention around breached status, consistency, or drawdown buffers.` : 'All active accounts remain safely within daily loss and max trailing drawdown limits.'} Your overall realized max drawdown across filtered trades is **${fmtCur(metrics.maxDrawdown)}** (${formatPercent(metrics.maxDrawdownPct, 2)}).`
+          : `No prop accounts linked yet. Across your filtered trades, max drawdown is ${fmtCur(metrics.maxDrawdown)} with a ${formatProfitFactor(metrics.profitFactor)} profit factor.`,
       kpis: [
         { label: 'Active Challenges', value: String(activeProps.filter((p) => p.status === 'Active' || p.status === 'Warning').length), tone: 'brand' },
-        { label: 'Total Payouts', value: formatCurrency(activeProps.reduce((s, p) => s + p.payouts.filter((x) => x.status === 'Paid').reduce((a, b) => a + b.amount, 0), 0), 'USD', { compact: true }), tone: 'profit' },
+        { label: 'Total Payouts', value: fmtCur(activeProps.reduce((s, p) => s + p.payouts.filter((x) => x.status === 'Paid').reduce((a, b) => a + b.amount, 0), 0), { compact: true }), tone: 'profit' },
         { label: 'Warnings', value: String(atRisk.length), tone: atRisk.length > 0 ? 'warning' : 'profit' },
-        { label: 'Current DD', value: formatCurrency(metrics.currentDrawdown, 'USD', { compact: true }), tone: metrics.currentDrawdownPct > 4 ? 'loss' : 'neutral' },
+        { label: 'Current DD', value: fmtCur(metrics.currentDrawdown, { compact: true }), tone: metrics.currentDrawdownPct > 4 ? 'loss' : 'neutral' },
       ],
       insights: lines.length > 0 ? lines : ['Connect FTMO, TopStep, or Apex inside Prop Firm Sync for live rule monitoring.'],
       recommendations: [
@@ -1587,7 +1895,7 @@ export function generateZellaAIResponse(
       ],
       chartData: activeProps.map((p) => ({
         label: p.firm,
-        value: p.profitTarget > 0 ? Math.round((p.currentProfit / p.profitTarget) * 100) : 100,
+        value: p.profitTarget > 0 ? Math.round(clamp((p.currentProfit / p.profitTarget) * 100, 0, 100)) : 100,
         secondary: p.maxDrawdown > 0 ? Math.round((p.currentDrawdown / p.maxDrawdown) * 100) : 0,
       })),
       generatedAt,
@@ -1595,27 +1903,33 @@ export function generateZellaAIResponse(
   }
 
   // 6. Best exit / money left on table / MAE & MFE
-  if (/exit|mfe|mae|table|early|runner|scale|zella scale/.test(q)) {
+  if (!isExecutiveOverview && /exit|mfe|mae|table|early|runner|scale|zella scale/.test(q)) {
     const comp = computeWinLossComparison(closed);
     const totalLeft = metrics.totalMoneyLeftOnTable;
     const earlyExits = closed.filter((t) => t.status === 'Win' && t.zellaScale < 60);
+    const holdInsight =
+      comp.losses.count === 0
+        ? `No losing trades in active filter (average winner hold time: ${formatDuration(comp.wins.avgHoldMinutes)}).`
+        : comp.losses.avgHoldMinutes <= 0
+          ? `Average winner hold time is ${formatDuration(comp.wins.avgHoldMinutes)} (average loser hold time: <1m).`
+          : `Average winner hold time (${formatDuration(comp.wins.avgHoldMinutes)}) is ${comp.holdTimeRatio.toFixed(2)}× loser hold time (${formatDuration(comp.losses.avgHoldMinutes)}).`;
 
     return {
       id,
       query,
       category: 'exit_efficiency',
       title: 'Best Exit Efficiency & MFE Capture Analysis',
-      summary: `Your average Zella Exit Scale is **${metrics.avgExitEfficiency.toFixed(1)}/100**. Across winners, you capture **${comp.riskRewardCapturePct.toFixed(1)}%** of available MFE — leaving an estimated **${formatCurrency(totalLeft, 'USD')}** on the table relative to peak intra-trade excursions. **${earlyExits.length}** winning trades closed below 60% of their peak range.`,
+      summary: `Your average Zella Exit Scale is **${metrics.avgExitEfficiency.toFixed(1)}/100**. Across winners, you capture **${comp.riskRewardCapturePct.toFixed(1)}%** of available MFE — leaving an estimated **${fmtCur(totalLeft)}** on the table relative to peak intra-trade excursions. **${earlyExits.length}** winning trades closed below 60% of their peak range.`,
       kpis: [
         { label: 'Avg Exit Scale', value: `${metrics.avgExitEfficiency.toFixed(1)}/100`, tone: metrics.avgExitEfficiency >= 65 ? 'profit' : 'warning' },
         { label: 'MFE Capture', value: `${comp.riskRewardCapturePct.toFixed(1)}%`, tone: 'brand' },
-        { label: 'Left on Table', value: formatCurrency(totalLeft, 'USD', { compact: true }), tone: 'warning' },
+        { label: 'Left on Table', value: fmtCur(totalLeft, { compact: true }), tone: 'warning' },
         { label: 'Early Winners', value: String(earlyExits.length), tone: 'neutral' },
       ],
       insights: [
-        `Winning trades average MFE of ${formatCurrency(comp.wins.avgMFE, 'USD')} while closing at ${formatCurrency(comp.wins.avgPnl, 'USD')}.`,
-        `Losing trades average MAE of ${formatCurrency(comp.losses.avgMAE, 'USD')} while closing at ${formatCurrency(comp.losses.avgPnl, 'USD')}.`,
-        `Average winner hold time (${formatDuration(comp.wins.avgHoldMinutes)}) is ${comp.holdTimeRatio.toFixed(2)}× loser hold time (${formatDuration(comp.losses.avgHoldMinutes)}).`,
+        `Winning trades average MFE of ${fmtCur(comp.wins.avgMFE)} while closing at ${fmtCur(comp.wins.avgPnl)}.`,
+        `Losing trades average MAE of ${fmtCur(comp.losses.avgMAE)} while closing at ${fmtCur(comp.losses.avgPnl)}.`,
+        holdInsight,
       ],
       recommendations: [
         'Test a 50% partial exit at +1.5R and trail the remaining 50% behind 5m structure swings.',
@@ -1630,30 +1944,34 @@ export function generateZellaAIResponse(
   }
 
   // 7. Weekly review / digest
-  if (/week|digest|recap|summary|recent/.test(q)) {
+  if (!isExecutiveOverview && /week|digest|recap|summary|recent/.test(q)) {
     const endKey = getLatestReferenceDate(closed);
     const startKey = shiftDateKey(endKey, -6);
-    const weekTrades = closed.filter((t) => toDateKey(t.closeTime ?? t.openTime) >= startKey);
-    const wm = computeDashboardMetrics(weekTrades, 100000);
+    const weekTrades = closed.filter((t) => {
+      const dk = toNYDateKey(t.closeTime || t.openTime);
+      return dk >= startKey && dk <= endKey;
+    });
+    const wm = computeDashboardMetrics(weekTrades, initialBalance);
     const weekDaily = groupByDate(weekTrades, 0);
     const weekJournals = journalEntries.filter((j) => j.date >= startKey && j.date <= endKey);
+    const reviewDenom = Math.max(weekJournals.length, wm.totalTradingDays);
 
     return {
       id,
       query,
       category: 'weekly_review',
       title: `7-Day Performance Digest (${startKey} → ${endKey})`,
-      summary: `Over the last 7 days you logged **${wm.totalTrades} closed trades** across **${wm.totalTradingDays} trading days**, netting **${formatCurrency(wm.netPnl, 'USD', { signed: true })}** (${formatPercent(wm.winRate, 1)} WR, ${wm.profitFactor.toFixed(2)} PF, Zella Score **${wm.zellaScore.score}/100**). You completed **${weekJournals.filter((j) => j.reviewed).length}/${weekJournals.length || wm.totalTradingDays}** journal reviews.`,
+      summary: `Over the last 7 days you logged **${wm.totalTrades} closed trades** across **${wm.totalTradingDays} trading days**, netting **${fmtCur(wm.netPnl, { signed: true })}** (${formatPercent(wm.winRate, 1)} WR, ${formatProfitFactor(wm.profitFactor)} PF, Zella Score **${wm.zellaScore.score}/100**). You completed **${weekJournals.filter((j) => j.reviewed).length}/${reviewDenom}** journal reviews.`,
       kpis: [
-        { label: 'Weekly Net P&L', value: formatCurrency(wm.netPnl, 'USD', { compact: true, signed: true }), tone: wm.netPnl >= 0 ? 'profit' : 'loss' },
+        { label: 'Weekly Net P&L', value: fmtCur(wm.netPnl, { compact: true, signed: true }), tone: wm.netPnl >= 0 ? 'profit' : 'loss' },
         { label: 'Weekly Win Rate', value: `${wm.winRate.toFixed(1)}%`, tone: wm.winRate >= 50 ? 'profit' : 'warning' },
-        { label: 'Profit Factor', value: wm.profitFactor.toFixed(2), tone: 'brand' },
+        { label: 'Profit Factor', value: formatProfitFactor(wm.profitFactor), tone: 'brand' },
         { label: 'Zella Score', value: `${wm.zellaScore.score}/100`, tone: wm.zellaScore.score >= 70 ? 'profit' : 'warning' },
       ],
       insights: [
-        `Best day: ${wm.bestDayDate ?? '—'} (${formatCurrency(wm.bestDayPnl, 'USD', { signed: true })}) · Worst day: ${wm.worstDayDate ?? '—'} (${formatCurrency(wm.worstDayPnl, 'USD', { signed: true })}).`,
+        `Best day: ${wm.bestDayDate ?? '—'} (${fmtCur(wm.bestDayPnl, { signed: true })}) · Worst day: ${wm.worstDayDate ?? '—'} (${fmtCur(wm.worstDayPnl, { signed: true })}).`,
         `Total R captured: ${formatR(wm.totalR)} (avg ${formatR(wm.avgRealizedR)}/trade).`,
-        `Total commissions & fees paid: ${formatCurrency(wm.totalCommissions + wm.totalFees, 'USD')}.`,
+        `Total commissions & fees paid: ${fmtCur(wm.totalCommissions + wm.totalFees)}.`,
       ],
       recommendations: [
         'Tag any unreviewed trades from this week before Monday open.',
@@ -1665,7 +1983,12 @@ export function generateZellaAIResponse(
   }
 
   // 8. Symbol performance
-  if (/symbol|ticker|instrument|stock|pair|nq|es|nvda|eurusd|btc/.test(q)) {
+  if (
+    !isExecutiveOverview &&
+    /\b(symbols?|tickers?|instruments?|stocks?|pairs?|nq|mnq|es|mes|nvda|eurusd|gbpusd|xauusd|btc|btcusd|ethusd)\b/.test(
+      q,
+    )
+  ) {
     const bySym = computeReportBreakdown(closed, 'symbol', [], playbooks);
     const top = bySym[0];
     const bottom = bySym[bySym.length - 1];
@@ -1674,15 +1997,15 @@ export function generateZellaAIResponse(
       query,
       category: 'symbol_analysis',
       title: 'Instrument & Symbol Edge Breakdown',
-      summary: `Across **${bySym.length} traded symbols**, **${top.label}** leads with **${formatCurrency(top.netPnl, 'USD', { signed: true })}** (${top.trades} trades, ${top.winRate.toFixed(1)}% WR, ${top.profitFactor.toFixed(2)} PF). **${bottom.label}** trails at **${formatCurrency(bottom.netPnl, 'USD', { signed: true })}**.`,
+      summary: `Across **${bySym.length} traded symbols**, **${top.label}** leads with **${fmtCur(top.netPnl, { signed: true })}** (${top.trades} trades, ${top.winRate.toFixed(1)}% WR, ${formatProfitFactor(top.profitFactor)} PF). **${bottom.label}** trails at **${fmtCur(bottom.netPnl, { signed: true })}**.`,
       kpis: [
         { label: 'Top Symbol', value: top.label, tone: 'profit' },
-        { label: 'Top P&L', value: formatCurrency(top.netPnl, 'USD', { compact: true, signed: true }), tone: 'profit' },
+        { label: 'Top P&L', value: fmtCur(top.netPnl, { compact: true, signed: true }), tone: 'profit' },
         { label: 'Worst Symbol', value: bottom.label, tone: bottom.netPnl < 0 ? 'loss' : 'neutral' },
         { label: 'Symbols Traded', value: String(bySym.length), tone: 'brand' },
       ],
       insights: bySym.slice(0, 5).map(
-        (s) => `${s.label}: ${formatCurrency(s.netPnl, 'USD', { signed: true })} across ${s.trades} trades (${s.winRate.toFixed(0)}% WR, avg ${formatR(s.avgR)}).`,
+        (s) => `${s.label}: ${fmtCur(s.netPnl, { signed: true })} across ${s.trades} trades (${s.winRate.toFixed(0)}% WR, avg ${formatR(s.avgR)}).`,
       ),
       recommendations: [
         `Double down on your top 3 tickers (${bySym.slice(0, 3).map((x) => x.label).join(', ')}) where execution fluency is highest.`,
@@ -1704,17 +2027,17 @@ export function generateZellaAIResponse(
     query,
     category: 'overview',
     title: 'Executive AI Coaching Snapshot',
-    summary: `Across **${metrics.totalTrades} closed trades** (${metrics.totalTradingDays} days), your Net P&L is **${formatCurrency(metrics.netPnl, 'USD', { signed: true })}** with a **${formatPercent(metrics.winRate, 1)}** win rate, **${metrics.profitFactor.toFixed(2)}** profit factor, **${formatR(metrics.avgRealizedR)}** expectancy in R, and a **${metrics.zellaScore.score}/100 (${metrics.zellaScore.grade})** Zella Score.`,
+    summary: `Across **${metrics.totalTrades} closed trades** (${metrics.totalTradingDays} days), your Net P&L is **${fmtCur(metrics.netPnl, { signed: true })}** with a **${formatPercent(metrics.winRate, 1)}** win rate, **${formatProfitFactor(metrics.profitFactor)}** profit factor, **${formatR(metrics.avgRealizedR)}** expectancy in R, and a **${metrics.zellaScore.score}/100 (${metrics.zellaScore.grade})** Zella Score.`,
     kpis: [
       { label: 'Zella Score', value: `${metrics.zellaScore.score} (${metrics.zellaScore.grade})`, tone: metrics.zellaScore.score >= 70 ? 'profit' : 'brand' },
-      { label: 'Net P&L', value: formatCurrency(metrics.netPnl, 'USD', { compact: true, signed: true }), tone: metrics.netPnl >= 0 ? 'profit' : 'loss' },
-      { label: 'Profit Factor', value: metrics.profitFactor.toFixed(2), tone: 'brand' },
+      { label: 'Net P&L', value: fmtCur(metrics.netPnl, { compact: true, signed: true }), tone: metrics.netPnl >= 0 ? 'profit' : 'loss' },
+      { label: 'Profit Factor', value: formatProfitFactor(metrics.profitFactor), tone: 'brand' },
       { label: 'Max Drawdown', value: `${metrics.maxDrawdownPct.toFixed(1)}%`, tone: metrics.maxDrawdownPct > 8 ? 'loss' : 'warning' },
     ],
     insights: [
-      `Avg Win ${formatCurrency(metrics.avgWin, 'USD')} vs Avg Loss ${formatCurrency(metrics.avgLoss, 'USD')} (${metrics.avgWinLossRatio.toFixed(2)}× payoff ratio).`,
-      topPb ? `Best Playbook: **${topPb.label}** (${formatCurrency(topPb.netPnl, 'USD', { signed: true })}, ${topPb.winRate.toFixed(0)}% WR).` : 'Assign playbooks to more trades for deeper setup diagnostics.',
-      worstDay ? `Weakest weekday: **${worstDay.label}** (${formatCurrency(worstDay.netPnl, 'USD', { signed: true })}).` : 'Steady performance across weekdays.',
+      `Avg Win ${fmtCur(metrics.avgWin)} vs Avg Loss ${fmtCur(metrics.avgLoss)} (${fmtPayoff(metrics.avgWinLossRatio, metrics.losingTrades)}× payoff ratio).`,
+      topPb ? `Best Playbook: **${topPb.label}** (${fmtCur(topPb.netPnl, { signed: true })}, ${topPb.winRate.toFixed(0)}% WR).` : 'Assign playbooks to more trades for deeper setup diagnostics.',
+      worstDay ? `Weakest weekday: **${worstDay.label}** (${fmtCur(worstDay.netPnl, { signed: true })}).` : 'Steady performance across weekdays.',
       `SQN score: ${metrics.sqn.toFixed(2)} · Estimated annualized Sharpe: ${metrics.sharpeApprox.toFixed(2)} · Exit efficiency: ${metrics.avgExitEfficiency.toFixed(0)}/100.`,
     ],
     recommendations: [

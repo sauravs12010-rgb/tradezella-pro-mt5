@@ -41,6 +41,7 @@ import {
   getUI,
   openShareTradeModal,
   setRoute,
+  updateState,
   updateTrade,
 } from '../lib/store';
 
@@ -86,14 +87,142 @@ function round2(n: number): number {
   return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
+function round6(n: number): number {
+  return Math.round((n + Number.EPSILON) * 1e6) / 1e6;
+}
+
+function isoToLocalDateTimeInput(iso: string): string {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024; // 2 MB
+const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+function isSafeImageUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(trimmed)) return true;
+  if (/^blob:/i.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed, window.location.origin);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function recomputeTradeFromExecutions(trade: Trade, nextExecs: Execution[]): Partial<Trade> {
+  const sortedExecs = [...nextExecs].sort((a, b) => {
+    const ta = new Date(a.timestamp).getTime();
+    const tb = new Date(b.timestamp).getTime();
+    return (Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0);
+  });
+
+  const openAction: 'Buy' | 'Sell' = trade.side === 'Long' ? 'Buy' : 'Sell';
+  const closeAction: 'Buy' | 'Sell' = trade.side === 'Long' ? 'Sell' : 'Buy';
+  const entryFills = sortedExecs.filter((e) => e.action === openAction);
+  const exitFills = sortedExecs.filter((e) => e.action === closeAction);
+
+  const entryQty = round6(entryFills.reduce((s, e) => s + (Number.isFinite(e.quantity) ? Math.max(0, e.quantity) : 0), 0));
+  const exitQty = round6(exitFills.reduce((s, e) => s + (Number.isFinite(e.quantity) ? Math.max(0, e.quantity) : 0), 0));
+  const commissions = round2(
+    sortedExecs.reduce((s, e) => s + (Number.isFinite(e.fee) ? Math.max(0, e.fee) : 0), 0),
+  );
+
+  const avgEntry =
+    entryQty > 0
+      ? round6(entryFills.reduce((s, e) => s + e.price * e.quantity, 0) / entryQty)
+      : trade.avgEntry;
+  const avgExit =
+    exitQty > 0
+      ? round6(exitFills.reduce((s, e) => s + e.price * e.quantity, 0) / exitQty)
+      : undefined;
+
+  const quantity = entryQty > 0 ? entryQty : exitQty > 0 ? exitQty : trade.quantity;
+  const matchedQty = Math.min(entryQty, exitQty);
+  const openTime = entryFills[0]?.timestamp ?? sortedExecs[0]?.timestamp ?? trade.openTime;
+  const isClosed = entryQty > 0 && exitQty > 0 && exitQty >= entryQty - 1e-9;
+  const closeTime = isClosed ? exitFills[exitFills.length - 1].timestamp : undefined;
+
+  const openMs = new Date(openTime).getTime();
+  const closeMs = closeTime ? new Date(closeTime).getTime() : NaN;
+  const durationMinutes =
+    isClosed && Number.isFinite(openMs) && Number.isFinite(closeMs)
+      ? Math.max(0, Math.round((closeMs - openMs) / 60000))
+      : 0;
+
+  const dir = trade.side === 'Long' ? 1 : -1;
+  const mult = trade.contractMultiplier > 0 ? trade.contractMultiplier : 1;
+  const rawDiff = avgExit !== undefined && entryQty > 0 ? (avgExit - avgEntry) * dir : 0;
+  const grossPnl = avgExit !== undefined && matchedQty > 0 ? round2(rawDiff * matchedQty * mult) : 0;
+  const netPnl = round2(grossPnl - commissions - trade.fees + trade.swap);
+
+  let status: Trade['status'] = 'Open';
+  if (isClosed) {
+    if (netPnl > 0.01) status = 'Win';
+    else if (netPnl < -0.01) status = 'Loss';
+    else status = 'Breakeven';
+  }
+
+  const notional = avgEntry > 0 && quantity > 0 ? avgEntry * quantity * mult : 0;
+  const roiPct = notional > 0 ? round2((netPnl / notional) * 100) : 0;
+  const realizedR = trade.initialRisk > 0 ? round2(netPnl / trade.initialRisk) : 0;
+
+  const profile = getSymbolProfile(trade.symbol, avgEntry);
+  const tickSize = trade.tickSize && trade.tickSize > 0 ? trade.tickSize : profile.tickSize;
+  const symUpper = trade.symbol.toUpperCase();
+  const fallbackPipSize =
+    trade.assetClass === 'Forex'
+      ? symUpper.includes('JPY')
+        ? 0.01
+        : symUpper.includes('XAU')
+          ? 0.1
+          : 0.0001
+      : profile.tickSize;
+  const pipSize = trade.pipSize && trade.pipSize > 0 ? trade.pipSize : fallbackPipSize;
+
+  const points = round2(rawDiff);
+  const ticks = tickSize > 0 ? Math.round(rawDiff / tickSize) : 0;
+  const pips = pipSize > 0 ? round2(rawDiff / pipSize) : 0;
+
+  return {
+    executions: sortedExecs,
+    commissions,
+    quantity,
+    entryPrice: avgEntry,
+    exitPrice: avgExit,
+    avgEntry,
+    avgExit,
+    grossPnl,
+    netPnl,
+    roiPct,
+    realizedR,
+    status,
+    openTime,
+    closeTime,
+    durationMinutes,
+    points,
+    ticks,
+    pips,
+  };
+}
+
 export function renderTradeDetailPage(container: HTMLElement): () => void {
   let candleChart: CandlestickChart | null = null;
   const chartHandles: ChartHandle[] = [];
   const tabChartHandles: ChartHandle[] = [];
   let currentRemoveResize: (() => void) | null = null;
+  let flushPendingNote: (() => void) | null = null;
   let disposed = false;
 
   const destroyTabVisuals = () => {
+    if (flushPendingNote) {
+      const flush = flushPendingNote;
+      flushPendingNote = null;
+      flush();
+    }
     if (candleChart) {
       candleChart.destroy();
       candleChart = null;
@@ -123,35 +252,36 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
     );
 
     const targetId = ui.selectedTradeId;
-    let idx = targetId ? list.findIndex((t) => t.id === targetId) : -1;
-    let trade = idx >= 0 ? list[idx] : undefined;
-
-    if (!trade && targetId) {
+    if (targetId) {
+      let idx = list.findIndex((t) => t.id === targetId);
+      if (idx >= 0) {
+        return { trade: list[idx], list, idx };
+      }
       const fromAll = state.trades.find((t) => t.id === targetId);
       if (fromAll) {
-        trade = fromAll;
         list = [...state.trades].sort(
           (a, b) => new Date(b.openTime).getTime() - new Date(a.openTime).getTime(),
         );
         idx = list.findIndex((t) => t.id === targetId);
+        return { trade: fromAll, list, idx };
       }
+      return { trade: undefined, list, idx: -1 };
     }
 
-    if (!trade && list.length > 0) {
-      trade = list[0];
-      idx = 0;
+    if (list.length > 0) {
+      return { trade: list[0], list, idx: 0 };
     }
-    if (!trade && state.trades.length > 0) {
+    if (state.trades.length > 0) {
       list = [...state.trades].sort(
         (a, b) => new Date(b.openTime).getTime() - new Date(a.openTime).getTime(),
       );
-      trade = list[0];
-      idx = 0;
+      return { trade: list[0], list, idx: 0 };
     }
-    return { trade, list, idx };
+    return { trade: undefined, list, idx: -1 };
   };
 
   const render = () => {
+    if (disposed) return;
     destroyVisuals();
     container.innerHTML = '';
 
@@ -161,6 +291,7 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
     const { trade, list, idx } = resolveTrade();
 
     if (!trade) {
+      const targetId = getUI().selectedTradeId;
       container.appendChild(
         h(
           'div',
@@ -172,7 +303,7 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
               'div',
               { className: 'tz-empty' },
               h('div', { className: 'tz-empty-icon' }, icon('candlestick', 22)),
-              h('div', { className: 'tz-empty-title' }, 'No trade selected'),
+              h('div', { className: 'tz-empty-title' }, targetId ? 'Trade not found' : 'No trade selected'),
               h('div', { className: 'tz-empty-desc' }, 'Return to your Trades Log and select any trade to inspect executions, chart, and coaching insights.'),
               h(
                 'button',
@@ -198,6 +329,7 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
       formatDisplayMetric(v, viewMode, { signed, trade, initialBalance });
     const fmtMoney = (v: number, signed = true) =>
       formatDisplayMetric(v, viewMode === 'privacy' ? 'privacy' : 'dollars', { signed, trade });
+    const maskPrice = (p: number) => (viewMode === 'privacy' ? '••••' : formatPrice(p, trade.symbol));
     const pnlColor =
       trade.netPnl > 0 ? 'var(--profit-strong)' : trade.netPnl < 0 ? 'var(--loss-strong)' : 'var(--text-secondary)';
     const moneyLeftOnTable = Math.max(0, round2(trade.bestExitPnl - trade.netPnl));
@@ -303,7 +435,6 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
               const next = !trade.reviewed;
               updateTrade(trade.id, { reviewed: next });
               toast(next ? 'Marked trade as reviewed' : 'Marked trade unreviewed', 'info');
-              render();
             },
           },
           icon(trade.reviewed ? 'check-circle' : 'circle', 14),
@@ -381,14 +512,6 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
       className: 'tz-detail-split',
     });
 
-    // Responsive rule helper via inline check
-    const applyResponsive = () => {
-      grid.style.gridTemplateColumns = window.innerWidth <= 1024 ? 'minmax(0, 1fr)' : 'minmax(295px, 340px) minmax(0, 1fr)';
-    };
-    applyResponsive();
-    const onResize = () => applyResponsive();
-    window.addEventListener('resize', onResize);
-
     // ================= LEFT STICKY ANALYTICS SIDEBAR =================
     const sidebar = h('aside', {
       className: 'tz-card',
@@ -399,6 +522,17 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
         overflowY: 'auto',
       },
     });
+
+    // Responsive rule helper via inline check
+    const applyResponsive = () => {
+      const isNarrow = window.innerWidth <= 1024;
+      grid.style.gridTemplateColumns = isNarrow ? 'minmax(0, 1fr)' : 'minmax(295px, 340px) minmax(0, 1fr)';
+      sidebar.style.position = isNarrow ? 'static' : 'sticky';
+      sidebar.style.maxHeight = isNarrow ? 'none' : 'calc(100vh - var(--topbar-height) - 24px)';
+    };
+    applyResponsive();
+    const onResize = () => applyResponsive();
+    window.addEventListener('resize', onResize);
 
     // Hero Net P&L section
     sidebar.appendChild(
@@ -462,8 +596,8 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
       statPair('Planned / Realized R', viewMode === 'privacy' ? '••••' : `${trade.plannedR.toFixed(2)}R / ${formatR(trade.realizedR)}`),
       statPair('Ticks / Pips', viewMode === 'privacy' ? '••••' : trade.assetClass === 'Forex' ? formatPips(trade.pips) : formatTicks(trade.ticks)),
       statPair('Points', viewMode === 'privacy' ? '••••' : formatPoints(trade.points)),
-      statPair('MAE', `${fmtMoney(trade.mae)} (${formatPercent(trade.maePct, 2, true)})`, 'var(--loss-strong)'),
-      statPair('MFE', `${fmtMoney(trade.mfe)} (${formatPercent(trade.mfePct, 2, true)})`, 'var(--profit-strong)'),
+      statPair('MAE', viewMode === 'privacy' ? '••••' : `${fmtMoney(trade.mae)} (${formatPercent(trade.maePct, 2, true)})`, 'var(--loss-strong)'),
+      statPair('MFE', viewMode === 'privacy' ? '••••' : `${fmtMoney(trade.mfe)} (${formatPercent(trade.mfePct, 2, true)})`, 'var(--profit-strong)'),
     );
     sideBody.appendChild(metricsGrid);
 
@@ -484,26 +618,59 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
     }) as HTMLInputElement;
 
     const saveLevels = () => {
-      const sl = slInput.value === '' ? undefined : Number(slInput.value);
-      const tp = tpInput.value === '' ? undefined : Number(tpInput.value);
+      const rawSl = slInput.value.trim();
+      const rawTp = tpInput.value.trim();
+      const sl = rawSl === '' ? undefined : Number(rawSl);
+      const tp = rawTp === '' ? undefined : Number(rawTp);
+
+      if (sl !== undefined && (!Number.isFinite(sl) || sl <= 0)) {
+        toast('Stop Loss must be a positive price', 'warning');
+        return;
+      }
+      if (tp !== undefined && (!Number.isFinite(tp) || tp <= 0)) {
+        toast('Profit Target must be a positive price', 'warning');
+        return;
+      }
+
       const dir = trade.side === 'Long' ? 1 : -1;
+      if (sl !== undefined) {
+        if (dir === 1 && sl > trade.avgEntry) {
+          toast('Long Stop Loss must be at or below entry price', 'warning');
+          return;
+        }
+        if (dir === -1 && sl < trade.avgEntry) {
+          toast('Short Stop Loss must be at or above entry price', 'warning');
+          return;
+        }
+      }
+      if (tp !== undefined) {
+        if (dir === 1 && tp <= trade.avgEntry) {
+          toast('Long Profit Target must be above entry price', 'warning');
+          return;
+        }
+        if (dir === -1 && tp >= trade.avgEntry) {
+          toast('Short Profit Target must be below entry price', 'warning');
+          return;
+        }
+      }
+
       const qtyMult = Math.max(1e-6, trade.quantity * trade.contractMultiplier);
-      const nextRisk = sl !== undefined && Number.isFinite(sl)
-        ? Math.max(1, round2(Math.abs(trade.avgEntry - sl) * qtyMult))
+      const nextRisk = sl !== undefined
+        ? round2(Math.abs(trade.avgEntry - sl) * qtyMult)
         : trade.initialRisk;
-      const nextPlannedR = tp !== undefined && Number.isFinite(tp) && nextRisk > 0
-        ? round2(Math.max(0, (tp - trade.avgEntry) * dir * qtyMult) / nextRisk)
-        : trade.plannedR;
-      const nextRealizedR = nextRisk > 0 ? round2(trade.netPnl / nextRisk) : trade.realizedR;
+      const nextPlannedR = tp !== undefined && nextRisk > 0
+        ? round2(((tp - trade.avgEntry) * dir * qtyMult) / nextRisk)
+        : 0;
+      const nextRealizedR = nextRisk > 0 ? round2(trade.netPnl / nextRisk) : 0;
+
       updateTrade(trade.id, {
-        stopLoss: sl !== undefined && Number.isFinite(sl) ? sl : undefined,
-        takeProfit: tp !== undefined && Number.isFinite(tp) ? tp : undefined,
+        stopLoss: sl,
+        takeProfit: tp,
         initialRisk: nextRisk,
         plannedR: nextPlannedR,
         realizedR: nextRealizedR,
       });
       toast('Updated Stop Loss / Profit Target', 'success');
-      render();
     };
     slInput.addEventListener('change', saveLevels);
     tpInput.addEventListener('change', saveLevels);
@@ -592,9 +759,14 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
     pbSelect.addEventListener('change', () => {
       const nextId = pbSelect.value || undefined;
       const pb = nextId ? getPlaybookById(nextId) : undefined;
-      updateTrade(trade.id, { playbookId: nextId, setup: pb?.name ?? trade.setup });
+      const prevPb = trade.playbookId ? getPlaybookById(trade.playbookId) : undefined;
+      const nextSetup = pb
+        ? pb.name
+        : prevPb && trade.setup === prevPb.name
+          ? undefined
+          : trade.setup;
+      updateTrade(trade.id, { playbookId: nextId, setup: nextSetup });
       toast(pb ? `Assigned to ${pb.name}` : 'Cleared playbook', 'success');
-      render();
     });
     sideBody.appendChild(h('label', { className: 'tz-field' }, h('span', { className: 'tz-label' }, 'Playbook / Strategy'), pbSelect));
 
@@ -631,7 +803,6 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
             onClick: () => {
               updateTrade(trade.id, { rating: starVal });
               toast(`Rated ${starVal}/5 stars`, 'success');
-              render();
             },
           },
           '★',
@@ -672,12 +843,13 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
       if (!clean || trade.mistakes.includes(clean)) return;
       updateTrade(trade.id, { mistakes: [...trade.mistakes, clean] });
       toast(`Added mistake "${clean}"`, 'info');
-      render();
     };
     mistakeInput.addEventListener('keydown', (e: KeyboardEvent) => {
       if (e.key === 'Enter') {
         e.preventDefault();
         addMistake(mistakeInput.value);
+        mistakeInput.value = '';
+        mistakeInput.blur();
       }
     });
 
@@ -700,7 +872,6 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
                   type: 'button',
                   onClick: () => {
                     updateTrade(trade.id, { mistakes: trade.mistakes.filter((x) => x !== m) });
-                    render();
                   },
                 },
                 '×',
@@ -737,7 +908,8 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
         const val = tagInput.value.trim();
         if (!val || trade.tags.includes(val)) return;
         updateTrade(trade.id, { tags: [...trade.tags, val] });
-        render();
+        tagInput.value = '';
+        tagInput.blur();
       }
     });
     tagsSection.append(
@@ -756,7 +928,6 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
                 type: 'button',
                 onClick: () => {
                   updateTrade(trade.id, { tags: trade.tags.filter((x) => x !== tg) });
-                  render();
                 },
               },
               '×',
@@ -795,7 +966,6 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
                     updateTrade(trade.id, {
                       customTags: { ...trade.customTags, [cat.name]: nextVals },
                     });
-                    render();
                   },
                 },
                 val,
@@ -887,7 +1057,7 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
                   className: activeTf === tf ? 'active' : '',
                   onClick: () => {
                     activeTf = tf;
-                    renderChartTab();
+                    renderTabContent();
                   },
                 },
                 tf,
@@ -897,22 +1067,25 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
           h(
             'div',
             { className: 'flex items-center gap-1 flex-wrap' },
-            ...indMeta.map((im) =>
-              h(
+            ...indMeta.map((im) => {
+              const chipBtn = h(
                 'button',
                 {
                   type: 'button',
                   className: clsx('tz-chip', indicatorState[im.key] && 'tz-chip-active'),
+                  'aria-pressed': indicatorState[im.key],
                   style: { height: '28px', fontSize: '11px' },
                   onClick: () => {
                     indicatorState[im.key] = !indicatorState[im.key];
+                    chipBtn.classList.toggle('tz-chip-active', indicatorState[im.key]);
+                    chipBtn.setAttribute('aria-pressed', String(indicatorState[im.key]));
                     candleChart?.setIndicators({ ...indicatorState });
-                    renderChartTab();
                   },
                 },
                 im.label,
-              ),
-            ),
+              );
+              return chipBtn;
+            }),
           ),
         ),
         h(
@@ -946,15 +1119,15 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
       const legendRow = h(
         'div',
         { className: 'flex items-center gap-4 flex-wrap text-xs text-muted' },
-        h('span', { className: 'inline-flex items-center gap-1' }, h('span', { style: { color: entryColor, fontWeight: '700' } }, entryGlyph), `${entryLabel} ${formatPrice(trade.avgEntry, trade.symbol)}`),
+        h('span', { className: 'inline-flex items-center gap-1' }, h('span', { style: { color: entryColor, fontWeight: '700' } }, entryGlyph), `${entryLabel} ${maskPrice(trade.avgEntry)}`),
         trade.avgExit !== undefined
-          ? h('span', { className: 'inline-flex items-center gap-1' }, h('span', { style: { color: exitColor, fontWeight: '700' } }, exitGlyph), `${exitLabel} ${formatPrice(trade.avgExit, trade.symbol)}`)
+          ? h('span', { className: 'inline-flex items-center gap-1' }, h('span', { style: { color: exitColor, fontWeight: '700' } }, exitGlyph), `${exitLabel} ${maskPrice(trade.avgExit)}`)
           : null,
         trade.stopLoss !== undefined
-          ? h('span', { className: 'inline-flex items-center gap-1' }, h('span', { style: { width: '10px', height: '2px', background: '#ef4444' } }), `SL ${formatPrice(trade.stopLoss, trade.symbol)}`)
+          ? h('span', { className: 'inline-flex items-center gap-1' }, h('span', { style: { width: '10px', height: '2px', background: '#ef4444' } }), `SL ${maskPrice(trade.stopLoss)}`)
           : null,
         trade.takeProfit !== undefined
-          ? h('span', { className: 'inline-flex items-center gap-1' }, h('span', { style: { width: '10px', height: '2px', background: '#10b981' } }), `TP ${formatPrice(trade.takeProfit, trade.symbol)}`)
+          ? h('span', { className: 'inline-flex items-center gap-1' }, h('span', { style: { width: '10px', height: '2px', background: '#10b981' } }), `TP ${maskPrice(trade.takeProfit)}`)
           : null,
       );
 
@@ -976,26 +1149,30 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
         },
       );
 
-      const entryIdx = Math.floor(bars.length * 0.35);
-      const exitIdx = trade.avgExit !== undefined ? Math.floor(bars.length * 0.72) : -1;
+      const markers: ChartMarker[] = [];
+      if (bars.length > 0) {
+        const entryIdx = Math.min(bars.length - 1, Math.max(0, Math.floor(bars.length * 0.35)));
+        const exitIdx =
+          trade.avgExit !== undefined
+            ? Math.min(bars.length - 1, Math.max(0, Math.floor(bars.length * 0.72)))
+            : -1;
 
-      const markers: ChartMarker[] = [
-        {
+        markers.push({
           time: bars[entryIdx].time,
           position: trade.side === 'Long' ? 'belowBar' : 'aboveBar',
           color: trade.side === 'Long' ? '#10b981' : '#ef4444',
           shape: trade.side === 'Long' ? 'arrowUp' : 'arrowDown',
-          text: `${trade.side === 'Long' ? 'BUY' : 'SELL'} ${trade.quantity} @ ${formatPrice(trade.avgEntry, trade.symbol)}`,
-        },
-      ];
-      if (exitIdx >= 0 && trade.avgExit !== undefined) {
-        markers.push({
-          time: bars[exitIdx].time,
-          position: trade.side === 'Long' ? 'aboveBar' : 'belowBar',
-          color: trade.netPnl >= 0 ? '#059669' : '#dc2626',
-          shape: trade.side === 'Long' ? 'arrowDown' : 'arrowUp',
-          text: `EXIT ${formatPrice(trade.avgExit, trade.symbol)} (${formatDisplayMetric(trade.netPnl, 'dollars', { signed: true })})`,
+          text: `${trade.side === 'Long' ? 'BUY' : 'SELL'} ${trade.quantity} @ ${maskPrice(trade.avgEntry)}`,
         });
+        if (exitIdx >= 0 && trade.avgExit !== undefined) {
+          markers.push({
+            time: bars[exitIdx].time,
+            position: trade.side === 'Long' ? 'aboveBar' : 'belowBar',
+            color: trade.netPnl >= 0 ? '#059669' : '#dc2626',
+            shape: trade.side === 'Long' ? 'arrowDown' : 'arrowUp',
+            text: `EXIT ${maskPrice(trade.avgExit)} (${formatDisplayMetric(trade.netPnl, viewMode === 'privacy' ? 'privacy' : 'dollars', { signed: true })})`,
+          });
+        }
       }
 
       const priceLines: PriceLine[] = [
@@ -1069,8 +1246,8 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
         value: tk.floatingPnl,
         tooltipLines: [
           `Phase: ${tk.phase.toUpperCase()}`,
-          `Price: ${formatPrice(tk.bar.close, trade.symbol)}`,
-          `Floating R: ${formatR(tk.floatingR)}`,
+          `Price: ${maskPrice(tk.bar.close)}`,
+          `Floating R: ${viewMode === 'privacy' ? '••••' : formatR(tk.floatingR)}`,
           ...(tk.eventLabel ? [tk.eventLabel] : []),
         ],
       }));
@@ -1098,9 +1275,9 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
         h(
           'div',
           { className: 'grid grid-cols-4 gap-3' },
-          statPair('MAE (Max Heat)', `${fmtMoney(trade.mae)} (${formatPercent(trade.maePct, 2, true)})`, 'var(--loss-strong)'),
+          statPair('MAE (Max Heat)', viewMode === 'privacy' ? '••••' : `${fmtMoney(trade.mae)} (${formatPercent(trade.maePct, 2, true)})`, 'var(--loss-strong)'),
           statPair('Realized P&L', fmtMoney(trade.netPnl), pnlColor),
-          statPair('MFE (Peak Profit)', `${fmtMoney(trade.mfe)} (${formatPercent(trade.mfePct, 2, true)})`, 'var(--profit-strong)'),
+          statPair('MFE (Peak Profit)', viewMode === 'privacy' ? '••••' : `${fmtMoney(trade.mfe)} (${formatPercent(trade.mfePct, 2, true)})`, 'var(--profit-strong)'),
           statPair('Exit Efficiency', `${trade.zellaScale}%`, trade.zellaScale >= 60 ? 'var(--profit-strong)' : 'var(--warning-strong)'),
         ),
         chartHost,
@@ -1166,9 +1343,8 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
                       title: 'Remove execution',
                       onClick: () => {
                         const nextExecs = trade.executions.filter((x) => x.id !== ex.id);
-                        updateTrade(trade.id, { executions: nextExecs });
+                        updateTrade(trade.id, recomputeTradeFromExecutions(trade, nextExecs));
                         toast('Removed execution fill', 'info');
-                        render();
                       },
                     },
                     icon('trash-2', 13),
@@ -1183,7 +1359,7 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
       const exTime = h('input', {
         type: 'datetime-local',
         className: 'tz-input tz-input-sm',
-        value: (trade.closeTime ?? trade.openTime).slice(0, 16),
+        value: isoToLocalDateTimeInput(trade.closeTime ?? trade.openTime),
       }) as HTMLInputElement;
       const exAction = h(
         'select',
@@ -1234,26 +1410,27 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
               toast('Enter valid quantity and price', 'warning');
               return;
             }
-            const parsedTime = exTime.value ? new Date(exTime.value).toISOString() : new Date().toISOString();
+            const parsedDate = exTime.value ? new Date(exTime.value) : new Date();
+            if (!Number.isFinite(parsedDate.getTime())) {
+              toast('Enter a valid execution timestamp', 'warning');
+              return;
+            }
+            const parsedTime = parsedDate.toISOString();
             const newFill: Execution = {
-              id: `exec-${Date.now().toString(36)}`,
+              id: `exec-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
               timestamp: parsedTime,
               action: exAction.value as 'Buy' | 'Sell',
               quantity: qty,
               price,
               fee,
             };
-            const nextExecs = [...trade.executions, newFill].sort(
-              (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
-            );
-            const totalFees = round2(trade.commissions + fee);
-            updateTrade(trade.id, {
-              executions: nextExecs,
-              commissions: totalFees,
-              netPnl: round2(trade.grossPnl - totalFees - trade.fees + trade.swap),
-            });
+            const nextExecs = [...trade.executions, newFill];
+            updateTrade(trade.id, recomputeTradeFromExecutions(trade, nextExecs));
             toast('Added execution fill', 'success');
-            render();
+            const activeEl = document.activeElement as HTMLElement | null;
+            if (activeEl && addExecForm.contains(activeEl) && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'SELECT')) {
+              activeEl.blur();
+            }
           },
         },
         h('label', { className: 'tz-field' }, h('span', { className: 'tz-label' }, 'Timestamp'), exTime),
@@ -1284,23 +1461,48 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
     };
 
     const renderNotesTab = () => {
+      const latestNote = getState().trades.find((t) => t.id === trade.id)?.notes ?? trade.notes;
       const statusBadge = h('span', { className: 'tz-badge tz-badge-win' }, 'Saved');
       const noteArea = h('textarea', {
         className: 'tz-textarea',
         rows: 7,
         placeholder: 'Write your full trade thesis, catalyst, entry trigger, management thoughts, and post-trade lesson...',
-        value: trade.notes,
+        value: latestNote,
         style: { minHeight: '170px', fontSize: 'var(--text-sm)' },
       }) as HTMLTextAreaElement;
 
+      let hasPendingNote = false;
+      let pendingNoteValue = latestNote;
+
+      const persistNote = (value: string) => {
+        updateState(
+          (s) => {
+            const target = s.trades.find((t) => t.id === trade.id);
+            if (!target || target.notes === value) return;
+            target.notes = value;
+          },
+          { skipNotify: true },
+        );
+      };
+
       const saveNote = debounce(() => {
-        if (disposed) return;
-        updateTrade(trade.id, { notes: noteArea.value });
+        if (disposed || !noteArea.isConnected) return;
+        hasPendingNote = false;
+        persistNote(pendingNoteValue);
         statusBadge.className = 'tz-badge tz-badge-win';
         statusBadge.textContent = 'Saved';
       }, 350);
 
+      flushPendingNote = () => {
+        saveNote.cancel();
+        if (!hasPendingNote) return;
+        hasPendingNote = false;
+        persistNote(pendingNoteValue);
+      };
+
       noteArea.addEventListener('input', () => {
+        hasPendingNote = true;
+        pendingNoteValue = noteArea.value;
         statusBadge.className = 'tz-badge tz-badge-warn';
         statusBadge.textContent = 'Saving...';
         saveNote();
@@ -1308,31 +1510,73 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
 
       const fileInput = h('input', {
         type: 'file',
-        accept: 'image/*',
+        accept: 'image/png,image/jpeg,image/webp,image/gif',
         multiple: true,
         style: { display: 'none' },
       }) as HTMLInputElement;
 
       fileInput.addEventListener('change', () => {
-        const files = fileInput.files;
-        if (!files || files.length === 0) return;
-        Array.from(files).forEach((file) => {
-          const reader = new FileReader();
-          reader.onload = () => {
-            if (disposed || typeof reader.result !== 'string') return;
-            const latest = getState().trades.find((t) => t.id === trade.id) ?? trade;
-            const att: TradeAttachment = {
-              id: `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-              name: file.name,
-              url: reader.result,
-              type: 'image',
-              uploadedAt: new Date().toISOString(),
-            };
-            updateTrade(trade.id, { attachments: [...latest.attachments, att] });
-            toast(`Attached ${file.name}`, 'success');
-            render();
-          };
-          reader.readAsDataURL(file);
+        const files = fileInput.files ? Array.from(fileInput.files) : [];
+        fileInput.value = '';
+        if (files.length === 0) return;
+
+        const validFiles: File[] = [];
+        for (const file of files) {
+          if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
+            toast(`Skipped "${file.name}": only PNG, JPG, WebP, or GIF allowed`, 'warning');
+            continue;
+          }
+          if (file.size > MAX_ATTACHMENT_BYTES) {
+            toast(`Skipped "${file.name}": file exceeds 2 MB limit`, 'warning');
+            continue;
+          }
+          validFiles.push(file);
+        }
+        if (validFiles.length === 0) return;
+
+        let failedCount = 0;
+        void Promise.all(
+          validFiles.map(
+            (file) =>
+              new Promise<TradeAttachment | null>((resolve) => {
+                const reader = new FileReader();
+                reader.onload = () => {
+                  if (typeof reader.result !== 'string' || !isSafeImageUrl(reader.result)) {
+                    failedCount += 1;
+                    resolve(null);
+                    return;
+                  }
+                  resolve({
+                    id: `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+                    name: file.name,
+                    url: reader.result,
+                    type: 'image',
+                    uploadedAt: new Date().toISOString(),
+                  });
+                };
+                reader.onerror = () => {
+                  failedCount += 1;
+                  resolve(null);
+                };
+                reader.readAsDataURL(file);
+              }),
+          ),
+        ).then((results) => {
+          if (disposed) return;
+          const added = results.filter((att): att is TradeAttachment => att !== null);
+          if (failedCount > 0) {
+            toast(`Failed to read ${failedCount} screenshot${failedCount === 1 ? '' : 's'}`, 'error');
+          }
+          if (added.length === 0) return;
+          const latest = getState().trades.find((t) => t.id === trade.id);
+          if (!latest) return;
+          updateTrade(trade.id, { attachments: [...latest.attachments, ...added] });
+          toast(
+            added.length === 1
+              ? `Attached ${added[0].name}`
+              : `Attached ${added.length} screenshots`,
+            'success',
+          );
         });
       });
 
@@ -1345,13 +1589,18 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
       });
 
       for (const att of trade.attachments) {
+        const safeUrl = isSafeImageUrl(att.url) ? att.url : null;
         const openLightbox = () => {
+          if (!safeUrl) {
+            toast('Blocked attachment with unsupported image URL', 'warning');
+            return;
+          }
           mountModal({
             title: att.name,
             subtitle: `Uploaded ${formatDateTime(att.uploadedAt)}`,
             size: 'xl',
             body: h('img', {
-              src: att.url,
+              src: safeUrl,
               alt: att.name,
               style: { width: '100%', maxHeight: '72vh', objectFit: 'contain', borderRadius: 'var(--radius-md)' },
             }),
@@ -1371,19 +1620,35 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
                 flexDirection: 'column',
               },
             },
-            h(
-              'button',
-              {
-                type: 'button',
-                style: { padding: '0', border: '0', background: 'transparent', cursor: 'zoom-in' },
-                onClick: openLightbox,
-              },
-              h('img', {
-                src: att.url,
-                alt: att.name,
-                style: { width: '100%', height: '130px', objectFit: 'cover', display: 'block' },
-              }),
-            ),
+            safeUrl
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: { padding: '0', border: '0', background: 'transparent', cursor: 'zoom-in' },
+                    onClick: openLightbox,
+                  },
+                  h('img', {
+                    src: safeUrl,
+                    alt: att.name,
+                    style: { width: '100%', height: '130px', objectFit: 'cover', display: 'block' },
+                  }),
+                )
+              : h(
+                  'div',
+                  {
+                    style: {
+                      width: '100%',
+                      height: '130px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      color: 'var(--text-subtle)',
+                      fontSize: '11px',
+                    },
+                  },
+                  'Unsafe image URL',
+                ),
             h(
               'div',
               { className: 'flex items-center justify-between gap-2', style: { padding: '6px 8px' } },
@@ -1395,10 +1660,11 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
                   className: 'tz-btn tz-btn-ghost tz-btn-icon tz-btn-sm text-loss',
                   style: { width: '22px', height: '22px' },
                   onClick: () => {
+                    const latest = getState().trades.find((t) => t.id === trade.id);
+                    if (!latest) return;
                     updateTrade(trade.id, {
-                      attachments: trade.attachments.filter((x) => x.id !== att.id),
+                      attachments: latest.attachments.filter((x) => x.id !== att.id),
                     });
-                    render();
                   },
                 },
                 icon('trash-2', 12),
@@ -1461,7 +1727,7 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
                 },
                 icon('image', 22),
                 h('span', { className: 'text-sm font-medium text-primary' }, 'Click to upload annotated chart screenshots'),
-                h('span', { className: 'text-xs' }, 'PNG, JPG, or WebP stored locally with this trade'),
+                h('span', { className: 'text-xs' }, 'PNG, JPG, WebP, or GIF (max 2 MB) stored locally with this trade'),
               )
             : gallery,
         ),
@@ -1469,7 +1735,7 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
     };
 
     const renderInsightsTab = () => {
-      const allTrades = state.trades.filter((t) => t.status !== 'Open' && !t.isBacktest);
+      const allTrades = state.trades.filter((t) => t.status !== 'Open' && t.isBacktest === trade.isBacktest);
       const acctTrades = allTrades.filter((t) => t.accountId === trade.accountId);
       const avgAcctRisk = acctTrades.length > 0
         ? acctTrades.reduce((s, t) => s + t.initialRisk, 0) / acctTrades.length
@@ -1506,7 +1772,7 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
           `${trade.zellaScale}%`,
           efficiencyTone,
           moneyLeftOnTable > 0
-            ? `You captured ${trade.zellaScale}% of the available excursion and left ${fmtMoney(moneyLeftOnTable, false)} on the table vs best exit at ${formatPrice(trade.bestExitPrice, trade.symbol)}.`
+            ? `You captured ${trade.zellaScale}% of the available excursion and left ${fmtMoney(moneyLeftOnTable, false)} on the table vs best exit at ${maskPrice(trade.bestExitPrice)}.`
             : 'Excellent exit timing — you captured virtually all available favorable excursion.',
         ),
         buildInsightCard(
@@ -1528,7 +1794,7 @@ export function renderTradeDetailPage(container: HTMLElement): () => void {
           trade.mistakes.length > 0 ? `${trade.mistakes.length} tagged` : 'Clean Execution',
           trade.mistakes.length > 0 ? 'loss' : 'profit',
           trade.mistakes.length > 0
-            ? `Tagged: ${trade.mistakes.join(', ')}. Historically, trades with these same mistakes cost ${fmtMoney(Math.abs(mistakeCost), false)} in gross drawdowns.`
+            ? `Tagged: ${trade.mistakes.join(', ')}. Historically, trades with these same mistakes cost ${fmtMoney(Math.abs(mistakeCost), false)} in net losses.`
             : 'Zero mistakes tagged on this trade. Keep logging honest behavioral tags to surface recurring leaks.',
         ),
         buildInsightCard(

@@ -11,5 +11,5 @@ coverage/
 *.d.ts
 *.tsbuildinfo
 *.log
-data/*.tmp
+data/
 DESIGN_SPEC.md

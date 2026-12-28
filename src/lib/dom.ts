@@ -123,13 +123,25 @@ export function formatSafeHtml(raw: string): string {
     }
   };
 
-  const inline = (line: string): string =>
-    line
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
+  const inline = (line: string): string => {
+    const codeTokens: string[] = [];
+    let sentinel = '\u0000C';
+    while (line.includes(sentinel)) sentinel += 'X';
+    const withCodePlaceholders = line.replace(/`([^`]+)`/g, (_, code: string) => {
+      const idx = codeTokens.length;
+      codeTokens.push(`<code>${code}</code>`);
+      return `${sentinel}${idx}${sentinel}`;
+    });
+    const formatted = withCodePlaceholders
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/__([^_]+)__/g, '<strong>$1</strong>')
+      .replace(/(^|[^\w\\])__([^_]+)__(?=$|[^\w])/g, '$1<strong>$2</strong>')
       .replace(/\*([^*]+)\*/g, '<em>$1</em>')
-      .replace(/(^|[^\\])_([^_]+)_/g, '$1<em>$2</em>');
+      .replace(/(^|[^\w\\])_([^_]+)_(?=$|[^\w])/g, '$1<em>$2</em>');
+    return formatted.replace(
+      new RegExp(`${sentinel}(\\d+)${sentinel}`, 'g'),
+      (_, idx: string) => codeTokens[Number(idx)] ?? ''
+    );
+  };
 
   for (const rawLine of lines) {
     const line = rawLine.trimEnd();
@@ -243,6 +255,8 @@ export function h<K extends keyof HTMLElementTagNameMap>(
 ): HTMLElementTagNameMap[K] {
   const el = document.createElement(tag);
 
+  let deferredSelectValue: string | undefined;
+
   if (attrs) {
     for (const [key, val] of Object.entries(attrs)) {
       if (val === undefined || val === null) continue;
@@ -293,7 +307,11 @@ export function h<K extends keyof HTMLElementTagNameMap>(
       }
 
       if (key === 'value' && (tag === 'input' || tag === 'textarea' || tag === 'select')) {
-        (el as HTMLInputElement).value = String(val);
+        if (tag === 'select') {
+          deferredSelectValue = String(val);
+        } else {
+          (el as HTMLInputElement | HTMLTextAreaElement).value = String(val);
+        }
         continue;
       }
 
@@ -314,8 +332,17 @@ export function h<K extends keyof HTMLElementTagNameMap>(
   }
 
   for (const child of children) appendChild(el, child);
+  if (tag === 'select' && deferredSelectValue !== undefined) {
+    (el as HTMLSelectElement).value = deferredSelectValue;
+  }
   return el;
 }
+
+export type DebouncedFunction<T extends (...args: never[]) => unknown> = ((
+  ...args: Parameters<T>
+) => void) & {
+  cancel: () => void;
+};
 
 /**
  * Debounces calls to a function by `waitMs`.
@@ -323,15 +350,22 @@ export function h<K extends keyof HTMLElementTagNameMap>(
 export function debounce<T extends (...args: never[]) => unknown>(
   fn: T,
   waitMs = 200
-): (...args: Parameters<T>) => void {
+): DebouncedFunction<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
-  return (...args: Parameters<T>) => {
+  const debounced = ((...args: Parameters<T>) => {
     if (timer !== null) clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
       fn(...args);
     }, waitMs);
+  }) as DebouncedFunction<T>;
+  debounced.cancel = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
   };
+  return debounced;
 }
 
 /* ---------- Toast Notifications ---------- */
@@ -433,7 +467,7 @@ export function downloadFile(
   setTimeout(() => {
     link.remove();
     URL.revokeObjectURL(url);
-  }, 150);
+  }, 10000);
 }
 
 /**
@@ -482,17 +516,90 @@ export interface OverlayHandle {
   close: () => void;
 }
 
-let openOverlayCount = 0;
+interface OverlayEntry {
+  panel: HTMLElement;
+  close: () => void;
+}
 
-function lockBodyScroll() {
-  openOverlayCount += 1;
+const overlayStack: OverlayEntry[] = [];
+let overlayKeyListenerBound = false;
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'area[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+  '[contenteditable="true"]',
+].join(', ');
+
+function isElementVisible(el: HTMLElement): boolean {
+  if (el.hidden || el.closest('[hidden]')) return false;
+  const style = window.getComputedStyle(el);
+  return style.display !== 'none' && style.visibility !== 'hidden';
+}
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    isElementVisible
+  );
+}
+
+function handleOverlayKeyDown(e: KeyboardEvent): void {
+  const top = overlayStack[overlayStack.length - 1];
+  if (!top) return;
+
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    top.close();
+    return;
+  }
+
+  if (e.key === 'Tab') {
+    const focusables = getFocusableElements(top.panel);
+    if (focusables.length === 0) {
+      e.preventDefault();
+      top.panel.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+    if (e.shiftKey) {
+      if (!active || active === first || !top.panel.contains(active)) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (!active || active === last || !top.panel.contains(active)) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+}
+
+function pushOverlay(entry: OverlayEntry): void {
+  overlayStack.push(entry);
+  if (!overlayKeyListenerBound) {
+    overlayKeyListenerBound = true;
+    // Capture phase ensures topmost overlay intercepts Escape before Shell's bubble listener
+    document.addEventListener('keydown', handleOverlayKeyDown, true);
+  }
   document.body.style.overflow = 'hidden';
 }
 
-function unlockBodyScroll() {
-  openOverlayCount = Math.max(0, openOverlayCount - 1);
-  if (openOverlayCount === 0) {
+function popOverlay(entry: OverlayEntry): void {
+  const idx = overlayStack.indexOf(entry);
+  if (idx >= 0) overlayStack.splice(idx, 1);
+  if (overlayStack.length === 0) {
     document.body.style.overflow = '';
+    if (overlayKeyListenerBound) {
+      overlayKeyListenerBound = false;
+      document.removeEventListener('keydown', handleOverlayKeyDown, true);
+    }
   }
 }
 
@@ -522,6 +629,7 @@ export function mountModal(opts: ModalOptions): OverlayHandle {
       role: 'dialog',
       'aria-modal': 'true',
       'aria-label': opts.title,
+      tabIndex: -1,
       onClick: (e: Event) => e.stopPropagation(),
     },
     h(
@@ -543,40 +651,39 @@ export function mountModal(opts: ModalOptions): OverlayHandle {
       : null
   );
 
+  let backdropMouseDown = false;
   const backdrop = h(
     'div',
     {
       className: 'tz-modal-backdrop',
-      onClick: () => {
-        if (opts.closeOnBackdrop !== false) close();
+      onMouseDown: (e: MouseEvent) => {
+        backdropMouseDown = e.target === backdrop;
+      },
+      onClick: (e: MouseEvent) => {
+        const shouldClose = backdropMouseDown && e.target === backdrop;
+        backdropMouseDown = false;
+        if (shouldClose && opts.closeOnBackdrop !== false) close();
       },
     },
     dialog
   );
 
   let isClosed = false;
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      e.stopPropagation();
-      close();
-    }
-  };
+  const entry: OverlayEntry = { panel: dialog, close };
 
   function close() {
     if (isClosed) return;
     isClosed = true;
-    document.removeEventListener('keydown', onKeyDown);
     backdrop.remove();
-    unlockBodyScroll();
+    popOverlay(entry);
     opts.onClose?.();
-    if (previousFocus && typeof previousFocus.focus === 'function') {
+    if (previousFocus && previousFocus.isConnected && typeof previousFocus.focus === 'function') {
       previousFocus.focus();
     }
   }
 
   closeBtn.addEventListener('click', close);
-  document.addEventListener('keydown', onKeyDown);
-  lockBodyScroll();
+  pushOverlay(entry);
   document.body.appendChild(backdrop);
   closeBtn.focus();
 
@@ -619,6 +726,7 @@ export function mountDrawer(opts: DrawerOptions): OverlayHandle {
       role: 'dialog',
       'aria-modal': 'true',
       'aria-label': opts.title,
+      tabIndex: -1,
       onClick: (e: Event) => e.stopPropagation(),
     },
     h(
@@ -638,39 +746,44 @@ export function mountDrawer(opts: DrawerOptions): OverlayHandle {
       : null
   );
 
+  let backdropMouseDown = false;
   const backdrop = h(
     'div',
     {
       className: 'tz-drawer-backdrop',
-      onClick: () => close(),
+      onMouseDown: (e: MouseEvent) => {
+        backdropMouseDown = e.target === backdrop;
+      },
+      onClick: (e: MouseEvent) => {
+        const shouldClose = backdropMouseDown && e.target === backdrop;
+        backdropMouseDown = false;
+        if (shouldClose) close();
+      },
     },
     drawer
   );
 
   let isClosed = false;
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      e.stopPropagation();
-      close();
-    }
-  };
+  const entry: OverlayEntry = { panel: drawer, close };
 
   function close() {
     if (isClosed) return;
     isClosed = true;
-    document.removeEventListener('keydown', onKeyDown);
     backdrop.remove();
-    unlockBodyScroll();
+    popOverlay(entry);
     opts.onClose?.();
-    if (previousFocus && typeof previousFocus.focus === 'function') {
+    if (previousFocus && previousFocus.isConnected && typeof previousFocus.focus === 'function') {
       previousFocus.focus();
     }
   }
 
   closeBtn.addEventListener('click', close);
-  document.addEventListener('keydown', onKeyDown);
-  lockBodyScroll();
+  pushOverlay(entry);
   document.body.appendChild(backdrop);
+  closeBtn.focus();
+  if (document.activeElement !== closeBtn) {
+    getFocusableElements(drawer)[0]?.focus();
+  }
 
   return { el: backdrop, bodyEl, close };
 }

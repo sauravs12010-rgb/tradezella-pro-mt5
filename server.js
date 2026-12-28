@@ -22,6 +22,11 @@ const STORE_PATH = path.join(DATA_DIR, 'store.json');
 const MT5_CONNECTIONS_PATH = path.join(DATA_DIR, 'mt5_connections.json');
 const MT5_DOWNLOADS_DIR = path.resolve(__dirname, 'integrations', 'mt5');
 const MAX_BODY_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_SSE_CLIENTS = 100;
+const API_AUTH_TOKEN = typeof process.env.API_AUTH_TOKEN === 'string' ? process.env.API_AUTH_TOKEN : '';
+const IS_CLOUD_RUN = Boolean(process.env.K_SERVICE);
+
+const ALLOWED_CURRENCIES = new Set(['USD', 'INR', 'EUR', 'GBP']);
 
 const MT5_ALLOWED_DOWNLOADS = new Map([
   ['TradeZellaBridge.mq5', 'text/plain; charset=utf-8'],
@@ -62,17 +67,85 @@ const MIME_TYPES = {
   '.mq5': 'text/plain; charset=utf-8',
 };
 
+/* ---------- Input Coercion & Validation Helpers ---------- */
+function toFiniteNumber(val) {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function toNonNegativeFinite(val) {
+  const n = toFiniteNumber(val);
+  return n !== null && n >= 0 ? n : null;
+}
+
+function normalizeStringField(val, maxLen) {
+  if (typeof val !== 'string') return '';
+  return val.trim().slice(0, maxLen);
+}
+
+function normalizeLogin(val) {
+  if (val === null || val === undefined || typeof val === 'boolean') return '';
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return '';
+    val = String(Math.trunc(val));
+  } else if (typeof val !== 'string') {
+    return '';
+  }
+  const s = val.trim().slice(0, 40);
+  if (!s || s === '0') return '';
+  return s;
+}
+
+function normalizeCurrency(val) {
+  if (typeof val !== 'string') return '';
+  const upper = val.trim().toUpperCase().slice(0, 3);
+  return ALLOWED_CURRENCIES.has(upper) ? upper : '';
+}
+
+function parseBreakevenThreshold(val, fallback = 15) {
+  const n = toNonNegativeFinite(val);
+  return n !== null ? n : fallback;
+}
+
+function formatByteLimit(bytes) {
+  if (bytes >= 1024 * 1024 && bytes % (1024 * 1024) === 0) {
+    return `${bytes / (1024 * 1024)}MB`;
+  }
+  if (bytes >= 1024 && bytes % 1024 === 0) {
+    return `${bytes / 1024}KB`;
+  }
+  return `${bytes} bytes`;
+}
+
 /* ---------- SSE Real-Time Broadcast Hub ---------- */
 const sseClients = new Set();
+
+function pruneDeadSseClients() {
+  for (const res of sseClients) {
+    if (res.writableEnded || res.destroyed) {
+      sseClients.delete(res);
+    }
+  }
+}
 
 function broadcastSSE(eventName, payload) {
   if (sseClients.size === 0) return;
   const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const res of sseClients) {
+    if (res.writableEnded || res.destroyed) {
+      sseClients.delete(res);
+      continue;
+    }
     try {
       res.write(frame);
     } catch {
       sseClients.delete(res);
+      try {
+        res.destroy();
+      } catch {
+        // Ignore
+      }
     }
   }
 }
@@ -87,6 +160,10 @@ function setSecurityHeaders(res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+  );
 }
 
 function applyCors(req, res) {
@@ -103,17 +180,66 @@ function applyCors(req, res) {
   return false;
 }
 
-function sendJson(res, statusCode, data) {
+function checkApiAuth(req, res) {
+  if (API_AUTH_TOKEN) {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader !== 'string' || !/^Bearer\s+/i.test(authHeader)) {
+      sendJson(res, 401, { error: 'Unauthorized: Bearer token required' });
+      return false;
+    }
+    const provided = authHeader.replace(/^Bearer\s+/i, '').trim();
+    const expectedHash = crypto.createHash('sha256').update(API_AUTH_TOKEN, 'utf8').digest();
+    const providedHash = crypto.createHash('sha256').update(provided, 'utf8').digest();
+    if (!provided || !crypto.timingSafeEqual(expectedHash, providedHash)) {
+      sendJson(res, 401, { error: 'Unauthorized: Invalid bearer token' });
+      return false;
+    }
+    return true;
+  }
+  if (IS_CLOUD_RUN) {
+    sendJson(res, 503, { error: 'Server authentication is not configured (API_AUTH_TOKEN missing).' });
+    return false;
+  }
+  return true;
+}
+
+function hasJsonContentType(req) {
+  const ct = req.headers['content-type'];
+  if (typeof ct !== 'string') return false;
+  return /^application\/json\b/i.test(ct.trim());
+}
+
+function sendJson(res, statusCode, data, extraHeaders = {}) {
+  if (res.headersSent) return;
   const body = JSON.stringify(data);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body, 'utf8'),
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(body);
 }
 
+function sendJsonError(req, res, err, fallbackMessage = 'Bad request', extraFields = {}) {
+  const code = err && typeof err.statusCode === 'number' ? err.statusCode : 400;
+  if (code >= 500) console.error('[server] Request error:', err);
+  const payload = { ...extraFields, error: err instanceof Error ? err.message : fallbackMessage };
+  if (code === 413) {
+    res.once('finish', () => {
+      if (!req.destroyed) req.destroy();
+    });
+    res.once('close', () => {
+      if (!req.destroyed) req.destroy();
+    });
+    sendJson(res, 413, payload, { Connection: 'close' });
+    return;
+  }
+  sendJson(res, code, payload);
+}
+
 function sendText(res, statusCode, text, contentType = 'text/plain; charset=utf-8') {
+  if (res.headersSent) return;
   const buf = Buffer.from(text, 'utf8');
   res.writeHead(statusCode, {
     'Content-Type': contentType,
@@ -124,48 +250,94 @@ function sendText(res, statusCode, text, contentType = 'text/plain; charset=utf-
 
 function readJsonBody(req, limitBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
+    const contentLengthHeader = req.headers['content-length'];
+    const declaredLength =
+      contentLengthHeader !== undefined ? Number(contentLengthHeader) : NaN;
+    const hasDeclaredBody =
+      (Number.isFinite(declaredLength) && declaredLength > 0) ||
+      Boolean(req.headers['transfer-encoding']);
+
+    if (Number.isFinite(declaredLength) && declaredLength > limitBytes) {
+      req.pause();
+      const err = new Error(`Payload exceeds ${formatByteLimit(limitBytes)} limit`);
+      err.statusCode = 413;
+      reject(err);
+      return;
+    }
+
+    if (hasDeclaredBody && !hasJsonContentType(req)) {
+      req.pause();
+      const err = new Error('Content-Type must be application/json');
+      err.statusCode = 415;
+      reject(err);
+      return;
+    }
+
     const chunks = [];
     let total = 0;
-    let aborted = false;
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
 
     req.on('data', (chunk) => {
-      if (aborted) return;
+      if (settled) return;
       total += chunk.length;
       if (total > limitBytes) {
-        aborted = true;
-        const err = new Error('Payload exceeds 15MB limit');
+        req.pause();
+        const err = new Error(`Payload exceeds ${formatByteLimit(limitBytes)} limit`);
         err.statusCode = 413;
-        reject(err);
-        req.destroy();
+        fail(err);
         return;
       }
       chunks.push(chunk);
     });
 
     req.on('end', () => {
-      if (aborted) return;
+      if (settled) return;
       try {
         const raw = Buffer.concat(chunks).toString('utf8');
         if (!raw.trim()) {
           const err = new Error('Empty JSON body');
           err.statusCode = 400;
-          return reject(err);
+          fail(err);
+          return;
         }
+        if (!hasJsonContentType(req)) {
+          const err = new Error('Content-Type must be application/json');
+          err.statusCode = 415;
+          fail(err);
+          return;
+        }
+        settled = true;
         resolve(JSON.parse(raw));
       } catch {
         const err = new Error('Invalid JSON body');
         err.statusCode = 400;
-        reject(err);
+        fail(err);
       }
     });
 
-    req.on('error', reject);
+    req.on('aborted', () => {
+      const err = new Error('Request aborted');
+      err.statusCode = 400;
+      fail(err);
+    });
+
+    req.on('error', (err) => {
+      fail(err);
+    });
   });
 }
 
 function sanitizeJsonValue(value, depth = 0) {
   if (depth > 32) {
-    throw new Error('JSON nesting depth limit exceeded');
+    const err = new Error('JSON nesting depth limit exceeded');
+    err.statusCode = 400;
+    throw err;
   }
   if (value === null || typeof value === 'string' || typeof value === 'boolean') {
     return value;
@@ -214,6 +386,54 @@ async function writeFileAtomically(filePath, payload) {
     throw err;
   }
   return Buffer.byteLength(serialized, 'utf8');
+}
+
+async function snapshotFile(filePath) {
+  try {
+    const content = await fs.readFile(filePath, 'utf8');
+    return { exists: true, content };
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { exists: false, content: '' };
+    throw err;
+  }
+}
+
+async function restoreFile(filePath, snapshot) {
+  if (!snapshot.exists) {
+    try {
+      await fs.unlink(filePath);
+    } catch {
+      // Ignore if already absent
+    }
+    return;
+  }
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  const base = path.basename(filePath, '.json');
+  const tmpName = `${base}.rollback.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  const tmpPath = path.join(DATA_DIR, tmpName);
+  try {
+    await fs.writeFile(tmpPath, snapshot.content, { encoding: 'utf8', mode: 0o600 });
+    await fs.rename(tmpPath, filePath);
+  } catch (err) {
+    try {
+      await fs.unlink(tmpPath);
+    } catch {
+      // Ignore cleanup failure
+    }
+    console.error(`[server] Rollback failed for ${filePath}:`, err);
+  }
+}
+
+async function writeDualFilesWithRollback(firstPath, firstPayload, secondPath, secondPayload) {
+  const firstSnapshot = await snapshotFile(firstPath);
+  const bytes = await writeFileAtomically(firstPath, firstPayload);
+  try {
+    await writeFileAtomically(secondPath, secondPayload);
+  } catch (err) {
+    await restoreFile(firstPath, firstSnapshot);
+    throw err;
+  }
+  return bytes;
 }
 
 async function readJsonFile(filePath, fallback) {
@@ -355,72 +575,83 @@ function mergeConvertedTradesIntoStore(store, converted, accountId, accountMeta 
 
   const byId = new Map();
   const byPosId = new Map();
-  store.trades.forEach((t, idx) => {
-    if (t?.id) byId.set(t.id, idx);
-    if (t?.mt5PositionId && t.accountId === accountId) {
-      byPosId.set(`${t.accountId}::${t.mt5PositionId}`, idx);
-    }
-  });
+  const indexTrade = (t, idx) => {
+    if (!t) return;
+    const acct = t.accountId || accountId;
+    if (t.id) byId.set(`${acct}::${t.id}`, idx);
+    if (t.mt5PositionId) byPosId.set(`${acct}::${t.mt5PositionId}`, idx);
+  };
+  store.trades.forEach((t, idx) => indexTrade(t, idx));
 
   for (const ut of updatedTrades) {
     if (!ut) continue;
-    let idx = ut.id !== undefined ? byId.get(ut.id) : undefined;
+    let idx = ut.id !== undefined ? byId.get(`${accountId}::${ut.id}`) : undefined;
     if (idx === undefined && ut.mt5PositionId) {
       idx = byPosId.get(`${accountId}::${ut.mt5PositionId}`);
     }
     if (idx !== undefined) {
-      store.trades[idx] = { ...store.trades[idx], ...ut, isReal: true };
+      const mergedTrade = { ...store.trades[idx], ...ut, accountId, isReal: true };
+      store.trades[idx] = mergedTrade;
+      indexTrade(mergedTrade, idx);
     } else {
-      store.trades.unshift({ ...ut, isReal: true });
-      const newIdx = 0;
-      if (ut.id) byId.set(ut.id, newIdx);
+      const inserted = { ...ut, accountId, isReal: true };
+      const newIdx = store.trades.push(inserted) - 1;
+      indexTrade(inserted, newIdx);
     }
   }
 
   for (const nt of newTrades) {
     if (!nt) continue;
+    const idKey = nt.id ? `${accountId}::${nt.id}` : null;
     const posKey = nt.mt5PositionId ? `${accountId}::${nt.mt5PositionId}` : null;
-    if ((nt.id && byId.has(nt.id)) || (posKey && byPosId.has(posKey))) {
+    if ((idKey && byId.has(idKey)) || (posKey && byPosId.has(posKey))) {
       continue;
     }
-    store.trades.unshift({ ...nt, isReal: true });
+    const inserted = { ...nt, accountId, isReal: true };
+    const newIdx = store.trades.push(inserted) - 1;
+    indexTrade(inserted, newIdx);
   }
 
   // Upsert target TradingAccount
   const patch = converted?.accountPatch || {};
   let acct = store.accounts.find((a) => a.id === accountId);
   const nowIso = new Date().toISOString();
-  const initBal = Number(patch.initialBalance ?? accountMeta.initialBalance ?? acct?.initialBalance ?? 0);
-  const bal = Number(patch.balance ?? accountMeta.balance ?? acct?.balance ?? initBal);
-  const currency = patch.currency || accountMeta.currency || acct?.currency || 'USD';
-  const broker = patch.broker || accountMeta.broker || acct?.broker || 'MetaTrader 5';
-  const name = accountMeta.name || acct?.name || (accountMeta.login ? `MT5 #${accountMeta.login}` : 'MT5 Live Account');
+
+  const explicitInitBal = toNonNegativeFinite(patch.initialBalance) ?? toNonNegativeFinite(accountMeta.initialBalance);
+  const explicitBal = toFiniteNumber(patch.balance) ?? toFiniteNumber(accountMeta.balance);
+  const resolvedCurrency = normalizeCurrency(patch.currency) || normalizeCurrency(accountMeta.currency);
+  const explicitBroker = normalizeStringField(patch.broker, 80) || normalizeStringField(accountMeta.broker, 80);
+  const resolvedLogin = normalizeLogin(accountMeta.login) || normalizeLogin(patch.mt5Login) || normalizeLogin(patch.accountNumber);
+  const tradeModeStr = normalizeStringField(accountMeta.tradeMode, 20) || normalizeStringField(patch.tradeMode, 20);
+  const name =
+    normalizeStringField(accountMeta.name, 80) ||
+    acct?.name ||
+    (resolvedLogin ? `MT5 #${resolvedLogin}` : 'MT5 Live Account');
 
   if (!acct) {
+    const initialBal = explicitInitBal ?? (explicitBal !== null && explicitBal >= 0 ? explicitBal : 0);
+    const bal = explicitBal ?? initialBal;
     acct = {
       id: accountId,
       name,
-      broker,
-      type:
-        String(accountMeta.tradeMode || patch.tradeMode || '').toLowerCase().includes('demo')
-          ? 'Demo'
-          : 'Live',
-      balance: round2(bal || 0),
-      initialBalance: round2(initBal || bal || 10000),
-      currency: ['USD', 'INR', 'EUR', 'GBP'].includes(currency) ? currency : 'USD',
+      broker: explicitBroker || 'MetaTrader 5',
+      type: tradeModeStr.toLowerCase().includes('demo') ? 'Demo' : 'Live',
+      balance: round2(bal),
+      initialBalance: round2(initialBal),
+      currency: resolvedCurrency || 'USD',
       archived: false,
       color: '#10B981',
-      accountNumber: accountMeta.login ? String(accountMeta.login) : undefined,
+      accountNumber: resolvedLogin || undefined,
       lastSyncedAt: nowIso,
       isReal: true,
     };
-    store.accounts.unshift(acct);
+    store.accounts.push(acct);
   } else {
-    if (accountMeta.broker || patch.broker) acct.broker = broker;
-    if (Number.isFinite(bal) && bal > 0) acct.balance = round2(bal);
-    if (Number.isFinite(initBal) && initBal > 0) acct.initialBalance = round2(initBal);
-    if (accountMeta.login) acct.accountNumber = String(accountMeta.login);
-    if (currency && ['USD', 'INR', 'EUR', 'GBP'].includes(currency)) acct.currency = currency;
+    if (explicitBroker) acct.broker = explicitBroker;
+    if (explicitBal !== null) acct.balance = round2(explicitBal);
+    if (explicitInitBal !== null) acct.initialBalance = round2(explicitInitBal);
+    if (resolvedLogin) acct.accountNumber = resolvedLogin;
+    if (resolvedCurrency) acct.currency = resolvedCurrency;
     acct.lastSyncedAt = nowIso;
     acct.isReal = true;
   }
@@ -480,7 +711,10 @@ async function handleApi(req, res, pathname, url) {
     return;
   }
 
-  applyCors(req, res);
+  if (!applyCors(req, res)) {
+    sendJson(res, 403, { error: 'Origin not allowed' });
+    return;
+  }
 
   // Core Health
   if (pathname === '/api/health' && req.method === 'GET') {
@@ -506,127 +740,7 @@ async function handleApi(req, res, pathname, url) {
     return;
   }
 
-  // Core State GET
-  if (pathname === '/api/state' && req.method === 'GET') {
-    try {
-      const parsed = await readStoreRaw();
-      if (!parsed) {
-        res.writeHead(204, { 'Cache-Control': 'no-store' });
-        res.end();
-        return;
-      }
-      sendJson(res, 200, parsed);
-    } catch (err) {
-      console.error('[server] Failed to read state store:', err);
-      sendJson(res, 500, { error: 'Failed to read persisted state' });
-    }
-    return;
-  }
-
-  // Core State PUT (guarded against stale overwrite of server-synced real MT5 trades)
-  if (pathname === '/api/state' && req.method === 'PUT') {
-    try {
-      const body = await readJsonBody(req);
-      if (!body || typeof body !== 'object' || Array.isArray(body)) {
-        sendJson(res, 400, { error: 'State payload must be a JSON object' });
-        return;
-      }
-      const sanitized = sanitizeJsonValue(body);
-      const result = await enqueueWrite(async () => {
-        const existing = await readStoreRaw();
-        const existingSeq = Number(existing?.mt5SyncSeq) || 0;
-        const incomingSeq = typeof sanitized.mt5SyncSeq === 'number' ? sanitized.mt5SyncSeq : null;
-
-        if (incomingSeq !== null && existingSeq > incomingSeq) {
-          return { conflict: true, mt5SyncSeq: existingSeq };
-        }
-
-        // Extra safety: if server has real MT5 trades and incoming omitted mt5SyncSeq completely
-        if (incomingSeq === null && existing && Array.isArray(existing.trades)) {
-          const serverReal = existing.trades.filter((t) => Boolean(t?.isReal));
-          const incomingIds = new Set((Array.isArray(sanitized.trades) ? sanitized.trades : []).map((t) => t?.id));
-          const missingReal = serverReal.filter((t) => t?.id && !incomingIds.has(t.id));
-          if (missingReal.length > 0) {
-            sanitized.trades = [...missingReal, ...(Array.isArray(sanitized.trades) ? sanitized.trades : [])];
-          }
-        }
-
-        const updatedAt = new Date().toISOString();
-        const envelope = {
-          ...sanitized,
-          mt5SyncSeq: Math.max(existingSeq, incomingSeq ?? 0),
-          updatedAt,
-        };
-        const bytes = await writeFileAtomically(STORE_PATH, envelope);
-        return { conflict: false, updatedAt, bytes, mt5SyncSeq: envelope.mt5SyncSeq };
-      });
-
-      if (result.conflict) {
-        sendJson(res, 409, {
-          ok: false,
-          error: 'State is behind latest MT5 sync; please refresh state.',
-          mt5SyncSeq: result.mt5SyncSeq,
-        });
-        return;
-      }
-      sendJson(res, 200, {
-        ok: true,
-        updatedAt: result.updatedAt,
-        bytes: result.bytes,
-        mt5SyncSeq: result.mt5SyncSeq,
-      });
-    } catch (err) {
-      const code = err && typeof err.statusCode === 'number' ? err.statusCode : 400;
-      if (code >= 500) console.error('[server] Failed to write state store:', err);
-      sendJson(res, code, { error: err instanceof Error ? err.message : 'Failed to save state' });
-    }
-    return;
-  }
-
-  // Optional AI Query helper
-  if (pathname === '/api/ai/query' && req.method === 'POST') {
-    try {
-      const body = await readJsonBody(req, 64 * 1024);
-      const query = typeof body?.query === 'string' ? body.query.trim().slice(0, 1200) : '';
-      if (!query) {
-        sendJson(res, 400, { error: 'Query text is required' });
-        return;
-      }
-      sendJson(res, 200, {
-        ok: true,
-        mode: 'client-analytics',
-        query,
-        message:
-          'Use the built-in TradeZella analytics engine for live grounded answers computed from the active filtered trade dataset.',
-        receivedAt: new Date().toISOString(),
-      });
-    } catch (err) {
-      const code = err && typeof err.statusCode === 'number' ? err.statusCode : 400;
-      sendJson(res, code, { error: err instanceof Error ? err.message : 'Bad request' });
-    }
-    return;
-  }
-
-  /* ---------------- MT5 Real-Time Bridge API ---------------- */
-
-  // SSE Stream
-  if (pathname === '/api/mt5/stream' && req.method === 'GET') {
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
-    res.write('retry: 5000\n\n: connected\n\n');
-    sseClients.add(res);
-    const cleanup = () => sseClients.delete(res);
-    req.on('close', cleanup);
-    res.on('close', cleanup);
-    res.on('error', cleanup);
-    return;
-  }
-
-  // Allowlisted Bridge Downloads
+  // Allowlisted Bridge Downloads (public static assets)
   if (pathname.startsWith('/api/mt5/downloads/') && (req.method === 'GET' || req.method === 'HEAD')) {
     const fileName = pathname.slice('/api/mt5/downloads/'.length);
     if (!MT5_ALLOWED_DOWNLOADS.has(fileName)) {
@@ -653,6 +767,152 @@ async function handleApi(req, res, pathname, url) {
     return;
   }
 
+  // Enforce API Bearer auth on all protected routes (excluding /api/mt5/sync which uses per-connection X-MT5-Key)
+  const isMt5Webhook = pathname === '/api/mt5/sync' && req.method === 'POST';
+  if (!isMt5Webhook && !checkApiAuth(req, res)) {
+    return;
+  }
+
+  // Core State GET
+  if (pathname === '/api/state' && req.method === 'GET') {
+    try {
+      const parsed = await readStoreRaw();
+      if (!parsed) {
+        res.writeHead(204, { 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      sendJson(res, 200, parsed);
+    } catch (err) {
+      console.error('[server] Failed to read state store:', err);
+      sendJson(res, 500, { error: 'Failed to read persisted state' });
+    }
+    return;
+  }
+
+  // Core State PUT (guarded against stale overwrite of server-synced real MT5 trades & accounts)
+  if (pathname === '/api/state' && req.method === 'PUT') {
+    try {
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'State payload must be a JSON object' });
+        return;
+      }
+      const sanitized = sanitizeJsonValue(body);
+      const result = await enqueueWrite(async () => {
+        const existing = await readStoreRaw();
+        const existingSeq = Number(existing?.mt5SyncSeq) || 0;
+        const incomingSeq =
+          typeof sanitized.mt5SyncSeq === 'number' && Number.isFinite(sanitized.mt5SyncSeq)
+            ? sanitized.mt5SyncSeq
+            : null;
+
+        if (incomingSeq !== null && existingSeq > incomingSeq) {
+          return { conflict: true, mt5SyncSeq: existingSeq };
+        }
+
+        // Extra safety: if server has real MT5 trades/accounts and incoming omitted mt5SyncSeq completely
+        if (incomingSeq === null && existing) {
+          if (Array.isArray(existing.trades)) {
+            const serverReal = existing.trades.filter((t) => Boolean(t?.isReal));
+            const incomingTrades = Array.isArray(sanitized.trades) ? sanitized.trades : [];
+            const incomingIds = new Set(incomingTrades.map((t) => t?.id));
+            const missingReal = serverReal.filter((t) => t?.id && !incomingIds.has(t.id));
+            if (missingReal.length > 0) {
+              sanitized.trades = [...missingReal, ...incomingTrades];
+            }
+          }
+          if (Array.isArray(existing.accounts)) {
+            const serverRealAccounts = existing.accounts.filter((a) => Boolean(a?.isReal));
+            const incomingAccounts = Array.isArray(sanitized.accounts) ? sanitized.accounts : [];
+            const incomingAcctIds = new Set(incomingAccounts.map((a) => a?.id));
+            const missingRealAccounts = serverRealAccounts.filter(
+              (a) => a?.id && !incomingAcctIds.has(a.id)
+            );
+            if (missingRealAccounts.length > 0) {
+              sanitized.accounts = [...missingRealAccounts, ...incomingAccounts];
+            }
+          }
+        }
+
+        const updatedAt = new Date().toISOString();
+        const envelope = {
+          ...sanitized,
+          // Never let the client inflate mt5SyncSeq
+          mt5SyncSeq: existingSeq,
+          updatedAt,
+        };
+        const bytes = await writeFileAtomically(STORE_PATH, envelope);
+        return { conflict: false, updatedAt, bytes, mt5SyncSeq: envelope.mt5SyncSeq };
+      });
+
+      if (result.conflict) {
+        sendJson(res, 409, {
+          ok: false,
+          error: 'State is behind latest MT5 sync; please refresh state.',
+          mt5SyncSeq: result.mt5SyncSeq,
+        });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        updatedAt: result.updatedAt,
+        bytes: result.bytes,
+        mt5SyncSeq: result.mt5SyncSeq,
+      });
+    } catch (err) {
+      sendJsonError(req, res, err, 'Failed to save state');
+    }
+    return;
+  }
+
+  // Optional AI Query helper
+  if (pathname === '/api/ai/query' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req, 64 * 1024);
+      const query = typeof body?.query === 'string' ? body.query.trim().slice(0, 1200) : '';
+      if (!query) {
+        sendJson(res, 400, { error: 'Query text is required' });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        mode: 'client-analytics',
+        query,
+        message:
+          'Use the built-in TradeZella analytics engine for live grounded answers computed from the active filtered trade dataset.',
+        receivedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      sendJsonError(req, res, err, 'Bad request');
+    }
+    return;
+  }
+
+  /* ---------------- MT5 Real-Time Bridge API ---------------- */
+
+  // SSE Stream
+  if (pathname === '/api/mt5/stream' && req.method === 'GET') {
+    pruneDeadSseClients();
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      sendJson(res, 503, { error: 'Too many active event stream connections' });
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write('retry: 5000\n\n: connected\n\n');
+    sseClients.add(res);
+    const cleanup = () => sseClients.delete(res);
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+    return;
+  }
+
   // List MT5 connections (masked keys only)
   if (pathname === '/api/mt5/connections' && req.method === 'GET') {
     try {
@@ -672,22 +932,38 @@ async function handleApi(req, res, pathname, url) {
   if (pathname === '/api/mt5/connections' && req.method === 'POST') {
     try {
       const body = await readJsonBody(req, 64 * 1024);
-      const name = String(body?.name || body?.accountName || 'MT5 Live Account').trim().slice(0, 80);
-      const broker = String(body?.broker || 'MetaTrader 5').trim().slice(0, 80);
-      const server = String(body?.server || '').trim().slice(0, 120);
-      const login = String(body?.login || '').trim().slice(0, 40);
-      const currencyRaw = String(body?.currency || 'USD').trim().toUpperCase();
-      const currency = ['USD', 'INR', 'EUR', 'GBP'].includes(currencyRaw) ? currencyRaw : 'USD';
-      const initialBalance = Math.max(0, Number(body?.initialBalance ?? body?.accountSize ?? 10000) || 10000);
-      const source = body?.source === 'python' ? 'python' : 'ea';
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        return;
+      }
+
+      const name =
+        normalizeStringField(body.name, 80) ||
+        normalizeStringField(body.accountName, 80) ||
+        'MT5 Live Account';
+      const broker = normalizeStringField(body.broker, 80) || 'MetaTrader 5';
+      const server = normalizeStringField(body.server, 120);
+      const login = normalizeLogin(body.login);
+      const currency = normalizeCurrency(body.currency) || 'USD';
+
+      const rawInit = body.initialBalance !== undefined ? body.initialBalance : body.accountSize;
+      let initialBalance = 10000;
+      if (rawInit !== undefined) {
+        const parsedInit = toNonNegativeFinite(rawInit);
+        if (parsedInit === null) {
+          sendJson(res, 400, { error: 'initialBalance must be a finite number >= 0' });
+          return;
+        }
+        initialBalance = parsedInit;
+      }
+
+      const source = body.source === 'python' ? 'python' : 'ea';
 
       const key = generateApiKey();
       const nowIso = new Date().toISOString();
       const connId = `mt5-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
       const accountId =
-        typeof body?.accountId === 'string' && body.accountId.trim()
-          ? body.accountId.trim().slice(0, 80)
-          : `acct-${connId}`;
+        normalizeStringField(body.accountId, 80) || `acct-${connId}`;
 
       const result = await enqueueWrite(async () => {
         const connections = await readConnections();
@@ -709,15 +985,16 @@ async function handleApi(req, res, pathname, url) {
             accountNumber: login || undefined,
             isReal: true,
           };
-          store.accounts.unshift(acct);
+          store.accounts.push(acct);
           store.mt5SyncSeq = (Number(store.mt5SyncSeq) || 0) + 1;
           store.lastUpdatedAt = nowIso;
           store.updatedAt = nowIso;
-          await writeFileAtomically(STORE_PATH, store);
         } else {
           acct.isReal = true;
-          await writeFileAtomically(STORE_PATH, store);
         }
+
+        const acctBal = toFiniteNumber(acct.balance);
+        const connBalance = round2(acctBal !== null ? acctBal : initialBalance);
 
         const newConn = {
           id: connId,
@@ -735,8 +1012,8 @@ async function handleApi(req, res, pathname, url) {
           lastError: null,
           syncedTrades: 0,
           openPositions: 0,
-          balance: round2(acct.balance || initialBalance),
-          equity: round2(acct.balance || initialBalance),
+          balance: connBalance,
+          equity: connBalance,
           leverage: null,
           tradeMode: null,
           source,
@@ -744,7 +1021,10 @@ async function handleApi(req, res, pathname, url) {
           updatedAt: nowIso,
         };
         connections.unshift(newConn);
-        await saveConnections(connections);
+        await writeDualFilesWithRollback(STORE_PATH, store, MT5_CONNECTIONS_PATH, {
+          connections,
+          updatedAt: nowIso,
+        });
         return newConn;
       });
 
@@ -762,8 +1042,7 @@ async function handleApi(req, res, pathname, url) {
         apiKey: key.plain,
       });
     } catch (err) {
-      const code = err && typeof err.statusCode === 'number' ? err.statusCode : 400;
-      sendJson(res, code, { error: err instanceof Error ? err.message : 'Failed to create MT5 connection' });
+      sendJsonError(req, res, err, 'Failed to create MT5 connection');
     }
     return;
   }
@@ -771,7 +1050,13 @@ async function handleApi(req, res, pathname, url) {
   // Rotate API key for a connection
   const rotateMatch = pathname.match(/^\/api\/mt5\/connections\/([^/]+)\/rotate-key$/);
   if (rotateMatch && req.method === 'POST') {
-    const connId = decodeURIComponent(rotateMatch[1]);
+    let connId;
+    try {
+      connId = decodeURIComponent(rotateMatch[1]);
+    } catch {
+      sendJson(res, 400, { error: 'Invalid connection ID encoding' });
+      return;
+    }
     try {
       const key = generateApiKey();
       const updated = await enqueueWrite(async () => {
@@ -788,6 +1073,11 @@ async function handleApi(req, res, pathname, url) {
         sendJson(res, 404, { error: 'MT5 connection not found' });
         return;
       }
+      broadcastSSE('mt5_sync', {
+        type: 'key_rotated',
+        connectionId: updated.id,
+        accountId: updated.accountId,
+      });
       sendJson(res, 200, {
         ok: true,
         connection: toSafeConnection(updated),
@@ -803,7 +1093,13 @@ async function handleApi(req, res, pathname, url) {
   // Delete connection
   const deleteMatch = pathname.match(/^\/api\/mt5\/connections\/([^/]+)$/);
   if (deleteMatch && req.method === 'DELETE') {
-    const connId = decodeURIComponent(deleteMatch[1]);
+    let connId;
+    try {
+      connId = decodeURIComponent(deleteMatch[1]);
+    } catch {
+      sendJson(res, 400, { error: 'Invalid connection ID encoding' });
+      return;
+    }
     const removeTrades = url.searchParams.get('removeTrades') === 'true';
     try {
       const result = await enqueueWrite(async () => {
@@ -811,9 +1107,10 @@ async function handleApi(req, res, pathname, url) {
         const idx = connections.findIndex((c) => c.id === connId);
         if (idx < 0) return null;
         const [removed] = connections.splice(idx, 1);
-        await saveConnections(connections);
+        const nowIso = new Date().toISOString();
 
         let removedTrades = 0;
+        let removedAccount = false;
         if (removeTrades) {
           const store = await readStoreRaw();
           if (store && Array.isArray(store.trades)) {
@@ -822,15 +1119,36 @@ async function handleApi(req, res, pathname, url) {
               (t) => !(t.accountId === removed.accountId && t.isReal)
             );
             removedTrades = before - store.trades.length;
-            store.accounts = (store.accounts || []).filter((a) => a.id !== removed.accountId);
+
+            const hasOtherConn = connections.some((c) => c.accountId === removed.accountId);
+            const hasRemainingTrades = store.trades.some((t) => t.accountId === removed.accountId);
+            if (!hasOtherConn && !hasRemainingTrades) {
+              const beforeAccts = Array.isArray(store.accounts) ? store.accounts.length : 0;
+              store.accounts = (store.accounts || []).filter((a) => a.id !== removed.accountId);
+              removedAccount = store.accounts.length < beforeAccts;
+              if (store.filters && Array.isArray(store.filters.accountIds)) {
+                store.filters.accountIds = store.filters.accountIds.filter(
+                  (id) => id !== removed.accountId
+                );
+              }
+            }
+
             store.mt5SyncSeq = (Number(store.mt5SyncSeq) || 0) + 1;
-            const nowIso = new Date().toISOString();
             store.lastUpdatedAt = nowIso;
             store.updatedAt = nowIso;
-            await writeFileAtomically(STORE_PATH, store);
+            await writeDualFilesWithRollback(
+              MT5_CONNECTIONS_PATH,
+              { connections, updatedAt: nowIso },
+              STORE_PATH,
+              store
+            );
+          } else {
+            await saveConnections(connections);
           }
+        } else {
+          await saveConnections(connections);
         }
-        return { deletedId: connId, accountId: removed.accountId, removedTrades };
+        return { deletedId: connId, accountId: removed.accountId, removedTrades, removedAccount };
       });
       if (!result) {
         sendJson(res, 404, { error: 'MT5 connection not found' });
@@ -849,20 +1167,44 @@ async function handleApi(req, res, pathname, url) {
   if (pathname === '/api/mt5/sync' && req.method === 'POST') {
     const plainKey = extractRequestApiKey(req);
     if (!plainKey) {
-      sendJson(res, 401, { ok: false, error: 'Missing X-MT5-Key header' });
+      req.pause();
+      sendJson(res, 401, { ok: false, error: 'Missing X-MT5-Key header' }, { Connection: 'close' });
       return;
     }
 
-    let body;
+    // Authenticate X-MT5-Key BEFORE buffering the full 15MB request body
     try {
-      body = await readJsonBody(req);
+      const preConnections = await readConnections();
+      const preConn = findConnectionByKey(preConnections, plainKey);
+      if (!preConn) {
+        req.pause();
+        sendJson(
+          res,
+          401,
+          { ok: false, error: 'Invalid MT5 Sync API Key' },
+          { Connection: 'close' }
+        );
+        return;
+      }
     } catch (err) {
-      const code = err && typeof err.statusCode === 'number' ? err.statusCode : 400;
-      sendJson(res, code, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON payload' });
+      console.error('[mt5] Pre-auth connection read error:', err);
+      sendJson(res, 500, { ok: false, error: 'Failed to verify MT5 Sync API Key' });
       return;
     }
 
-    const sanitized = sanitizeJsonValue(body);
+    let sanitized;
+    try {
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { ok: false, error: 'Sync payload must be a JSON object' });
+        return;
+      }
+      sanitized = sanitizeJsonValue(body);
+    } catch (err) {
+      sendJsonError(req, res, err, 'Invalid JSON payload', { ok: false });
+      return;
+    }
+
     try {
       const result = await enqueueWrite(async () => {
         const connections = await readConnections();
@@ -873,60 +1215,86 @@ async function handleApi(req, res, pathname, url) {
 
         const store = (await readStoreRaw()) || makeEmptyStore();
         const existingTrades = Array.isArray(store.trades) ? store.trades : [];
-        const acctMeta = sanitized?.account && typeof sanitized.account === 'object' ? sanitized.account : {};
+        const acctMeta =
+          sanitized?.account && typeof sanitized.account === 'object' && !Array.isArray(sanitized.account)
+            ? sanitized.account
+            : {};
         const deals = Array.isArray(sanitized?.deals) ? sanitized.deals : [];
         const positions = Array.isArray(sanitized?.positions) ? sanitized.positions : [];
 
+        const cleanLogin = normalizeLogin(acctMeta.login);
+        const cleanServer = normalizeStringField(acctMeta.server, 120);
+        const cleanBroker = normalizeStringField(acctMeta.company, 80);
+        const cleanCurrency = normalizeCurrency(acctMeta.currency);
+        const cleanTradeMode = normalizeStringField(acctMeta.tradeMode, 20);
+        const incomingLeverage = toNonNegativeFinite(acctMeta.leverage);
+        const incomingBalance = toFiniteNumber(acctMeta.balance);
+        const incomingEquity = toFiniteNumber(acctMeta.equity);
+
         const payload = {
-          source: sanitized?.source || 'ea',
+          source: sanitized?.source === 'python' ? 'python' : 'ea',
           isFinalBatch: sanitized?.isFinalBatch !== false,
-          account: acctMeta,
+          account: {
+            ...acctMeta,
+            ...(cleanLogin ? { login: cleanLogin } : { login: undefined }),
+            ...(cleanServer ? { server: cleanServer } : {}),
+            ...(cleanBroker ? { company: cleanBroker } : {}),
+            ...(cleanCurrency ? { currency: cleanCurrency } : {}),
+            ...(cleanTradeMode ? { tradeMode: cleanTradeMode } : {}),
+            ...(incomingLeverage !== null ? { leverage: incomingLeverage } : {}),
+            ...(incomingBalance !== null ? { balance: incomingBalance } : {}),
+            ...(incomingEquity !== null ? { equity: incomingEquity } : {}),
+          },
           deals,
           positions,
         };
 
         const converted = groupMT5DealsToTrades(payload, existingTrades, conn.accountId, {
-          breakevenThreshold: Number(store.settings?.breakevenThreshold ?? 15),
+          breakevenThreshold: parseBreakevenThreshold(store.settings?.breakevenThreshold, 15),
           source: payload.source,
         });
 
         const merged = mergeConvertedTradesIntoStore(store, converted, conn.accountId, {
           name: conn.name,
-          broker: acctMeta.company || conn.broker,
-          login: acctMeta.login !== undefined ? String(acctMeta.login) : conn.login,
-          currency: acctMeta.currency || conn.currency,
-          balance: acctMeta.balance ?? converted?.accountPatch?.balance,
-          tradeMode: acctMeta.tradeMode,
+          broker: cleanBroker || undefined,
+          login: cleanLogin || conn.login || undefined,
+          currency: cleanCurrency || conn.currency || undefined,
+          balance: incomingBalance !== null ? incomingBalance : converted?.accountPatch?.balance,
+          tradeMode: cleanTradeMode || undefined,
         });
-
-        await writeFileAtomically(STORE_PATH, store);
 
         const nowIso = new Date().toISOString();
         conn.lastSyncAt = nowIso;
         conn.lastHeartbeatAt = nowIso;
         conn.lastError = null;
         conn.syncStatus = 'connected';
-        conn.source = sanitized?.source === 'python' ? 'python' : 'ea';
-        if (acctMeta.login !== undefined && acctMeta.login !== '') conn.login = String(acctMeta.login);
-        if (acctMeta.server) conn.server = String(acctMeta.server);
-        if (acctMeta.company) conn.broker = String(acctMeta.company);
-        if (acctMeta.currency) conn.currency = String(acctMeta.currency).toUpperCase();
-        if (acctMeta.leverage !== undefined) conn.leverage = Number(acctMeta.leverage) || conn.leverage;
-        if (acctMeta.tradeMode !== undefined) conn.tradeMode = String(acctMeta.tradeMode);
-        if (acctMeta.balance !== undefined && Number.isFinite(Number(acctMeta.balance))) {
-          conn.balance = round2(Number(acctMeta.balance));
-        } else if (merged.account?.balance) {
-          conn.balance = round2(merged.account.balance);
+        conn.source = payload.source;
+        if (cleanLogin) conn.login = cleanLogin;
+        if (cleanServer) conn.server = cleanServer;
+        if (cleanBroker) conn.broker = cleanBroker;
+        if (cleanCurrency) conn.currency = cleanCurrency;
+        if (incomingLeverage !== null && incomingLeverage > 0) conn.leverage = incomingLeverage;
+        if (cleanTradeMode) conn.tradeMode = cleanTradeMode;
+
+        const mergedBal = toFiniteNumber(merged.account?.balance);
+        if (incomingBalance !== null) {
+          conn.balance = round2(incomingBalance);
+        } else if (mergedBal !== null) {
+          conn.balance = round2(mergedBal);
         }
-        if (acctMeta.equity !== undefined && Number.isFinite(Number(acctMeta.equity))) {
-          conn.equity = round2(Number(acctMeta.equity));
+        if (incomingEquity !== null) {
+          conn.equity = round2(incomingEquity);
         } else {
           conn.equity = conn.balance;
         }
         conn.syncedTrades = merged.realCount;
         conn.openPositions = merged.openCount;
         conn.updatedAt = nowIso;
-        await saveConnections(connections);
+
+        await writeDualFilesWithRollback(STORE_PATH, store, MT5_CONNECTIONS_PATH, {
+          connections,
+          updatedAt: nowIso,
+        });
 
         return {
           unauthorized: false,
@@ -970,27 +1338,44 @@ async function handleApi(req, res, pathname, url) {
 
   // Upload & Parse Real MT5 Report (.htm / .html / .csv / .tsv, supports UTF-16 LE!)
   if (pathname === '/api/mt5/import-report' && req.method === 'POST') {
+    let body;
     try {
-      const body = await readJsonBody(req);
+      body = await readJsonBody(req);
+    } catch (err) {
+      sendJsonError(req, res, err, 'Invalid JSON body', { ok: false });
+      return;
+    }
+
+    try {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+
       let input;
-      if (typeof body?.contentBase64 === 'string' && body.contentBase64.length > 0) {
+      if (typeof body.contentBase64 === 'string' && body.contentBase64.length > 0) {
         input = Buffer.from(body.contentBase64, 'base64');
-      } else if (typeof body?.contentText === 'string' && body.contentText.length > 0) {
+      } else if (typeof body.contentText === 'string' && body.contentText.length > 0) {
         input = body.contentText;
       } else {
         sendJson(res, 400, { ok: false, error: 'Report content (contentBase64 or contentText) is required' });
         return;
       }
 
-      const hideDemoTrades = Boolean(body?.hideDemoTrades);
-      const requestedAccountId =
-        typeof body?.accountId === 'string' && body.accountId.trim() ? body.accountId.trim() : null;
-      const requestedName =
-        typeof body?.accountName === 'string' && body.accountName.trim() ? body.accountName.trim() : null;
-      const requestedBroker =
-        typeof body?.broker === 'string' && body.broker.trim() ? body.broker.trim() : null;
-      const connectionId =
-        typeof body?.connectionId === 'string' && body.connectionId.trim() ? body.connectionId.trim() : null;
+      let explicitBreakevenThreshold = null;
+      if (body.breakevenThreshold !== undefined) {
+        explicitBreakevenThreshold = toNonNegativeFinite(body.breakevenThreshold);
+        if (explicitBreakevenThreshold === null) {
+          sendJson(res, 400, { ok: false, error: 'breakevenThreshold must be a finite number >= 0' });
+          return;
+        }
+      }
+
+      const hideDemoTrades = Boolean(body.hideDemoTrades);
+      const requestedAccountId = normalizeStringField(body.accountId, 80) || null;
+      const requestedName = normalizeStringField(body.accountName, 80) || null;
+      const requestedBroker = normalizeStringField(body.broker, 80) || null;
+      const connectionId = normalizeStringField(body.connectionId, 80) || null;
 
       // Validate decode works cleanly (handles UTF-16 LE/BE BOM!)
       const decodedPreview = typeof input === 'string' ? input : decodeBufferToText(input);
@@ -1003,41 +1388,72 @@ async function handleApi(req, res, pathname, url) {
         const store = (await readStoreRaw()) || makeEmptyStore();
         const connections = await readConnections();
 
-        let demoCleared = 0;
-        if (hideDemoTrades) {
-          const protectedIds = new Set(connections.map((c) => c.accountId));
-          if (requestedAccountId) protectedIds.add(requestedAccountId);
-          const cleared = clearDemoDataFromStore(store, protectedIds);
-          demoCleared = cleared.removedTrades;
-        }
-
         const conn = connectionId ? connections.find((c) => c.id === connectionId) : null;
         const targetAccountId =
           requestedAccountId ||
           conn?.accountId ||
           `acct-mt5-report-${crypto.createHash('sha1').update(requestedName || 'mt5').digest('hex').slice(0, 8)}`;
 
-        const converted = parseAndConvertMT5Report(input, store.trades || [], targetAccountId, {
-          breakevenThreshold: Number(body?.breakevenThreshold ?? store.settings?.breakevenThreshold ?? 15),
+        const existingForParse = hideDemoTrades
+          ? (Array.isArray(store.trades) ? store.trades : []).filter((t) => Boolean(t?.isReal))
+          : Array.isArray(store.trades)
+            ? store.trades
+            : [];
+
+        const breakevenThreshold =
+          explicitBreakevenThreshold !== null
+            ? explicitBreakevenThreshold
+            : parseBreakevenThreshold(store.settings?.breakevenThreshold, 15);
+
+        // Parse & validate report BEFORE calling clearDemoDataFromStore
+        const converted = parseAndConvertMT5Report(input, existingForParse, targetAccountId, {
+          breakevenThreshold,
         });
+
+        let demoCleared = 0;
+        if (hideDemoTrades) {
+          const protectedIds = new Set(connections.map((c) => c.accountId));
+          if (requestedAccountId) protectedIds.add(requestedAccountId);
+          protectedIds.add(targetAccountId);
+          const cleared = clearDemoDataFromStore(store, protectedIds);
+          demoCleared = cleared.removedTrades;
+        }
 
         const acctInfo = converted?.account || {};
         const acctPatch = converted?.accountPatch || {};
-        const resolvedLogin = acctPatch.mt5Login || acctPatch.accountNumber || acctInfo.login || undefined;
-        const resolvedBroker = requestedBroker || acctPatch.broker || acctInfo.company || 'MetaTrader 5';
-        const resolvedServer = acctPatch.mt5Server || acctInfo.server || '';
+        const resolvedLogin =
+          normalizeLogin(acctPatch.mt5Login) ||
+          normalizeLogin(acctPatch.accountNumber) ||
+          normalizeLogin(acctInfo.login);
+        const explicitReportBroker =
+          normalizeStringField(acctPatch.broker, 80) ||
+          normalizeStringField(acctInfo.company, 80);
+        const brokerForUpdate = requestedBroker || explicitReportBroker || '';
+        const resolvedServer =
+          normalizeStringField(acctPatch.mt5Server, 120) ||
+          normalizeStringField(acctInfo.server, 120);
+        const resolvedCurrency =
+          normalizeCurrency(acctPatch.currency) ||
+          normalizeCurrency(acctInfo.currency);
+        const resolvedBalance =
+          toFiniteNumber(acctPatch.balance) ?? toFiniteNumber(acctInfo.balance);
+        const resolvedInitBalance =
+          toNonNegativeFinite(acctPatch.initialBalance) ?? toNonNegativeFinite(acctInfo.initialDeposit);
+        const resolvedEquity =
+          toFiniteNumber(acctPatch.equity) ?? toFiniteNumber(acctInfo.equity);
+        const resolvedTradeMode =
+          normalizeStringField(acctPatch.tradeMode, 20) ||
+          normalizeStringField(acctInfo.tradeMode, 20);
 
         const merged = mergeConvertedTradesIntoStore(store, converted, targetAccountId, {
           name: requestedName || (resolvedLogin ? `MT5 #${resolvedLogin}` : 'MT5 Real Account'),
-          broker: resolvedBroker,
-          login: resolvedLogin,
-          currency: acctPatch.currency || acctInfo.currency,
-          balance: acctPatch.balance ?? acctInfo.balance,
-          initialBalance: acctPatch.initialBalance ?? acctInfo.initialDeposit,
-          tradeMode: acctPatch.tradeMode || acctInfo.tradeMode,
+          broker: brokerForUpdate || undefined,
+          login: resolvedLogin || undefined,
+          currency: resolvedCurrency || undefined,
+          balance: resolvedBalance !== null ? resolvedBalance : undefined,
+          initialBalance: resolvedInitBalance !== null ? resolvedInitBalance : undefined,
+          tradeMode: resolvedTradeMode || undefined,
         });
-
-        await writeFileAtomically(STORE_PATH, store);
 
         if (conn) {
           const nowIso = new Date().toISOString();
@@ -1045,13 +1461,25 @@ async function handleApi(req, res, pathname, url) {
           conn.syncStatus = 'connected';
           conn.syncedTrades = merged.realCount;
           conn.openPositions = merged.openCount;
-          conn.balance = round2(merged.account?.balance || conn.balance || 0);
-          conn.equity = round2(acctPatch.equity ?? acctInfo.equity ?? conn.balance);
-          if (resolvedLogin) conn.login = String(resolvedLogin);
-          if (resolvedBroker) conn.broker = resolvedBroker;
-          if (resolvedServer) conn.server = String(resolvedServer);
+          const mergedBal = toFiniteNumber(merged.account?.balance);
+          if (mergedBal !== null) {
+            conn.balance = round2(mergedBal);
+          }
+          if (resolvedEquity !== null) {
+            conn.equity = round2(resolvedEquity);
+          } else {
+            conn.equity = round2(toFiniteNumber(conn.balance) ?? 0);
+          }
+          if (resolvedLogin) conn.login = resolvedLogin;
+          if (brokerForUpdate) conn.broker = brokerForUpdate;
+          if (resolvedServer) conn.server = resolvedServer;
           conn.updatedAt = nowIso;
-          await saveConnections(connections);
+          await writeDualFilesWithRollback(STORE_PATH, store, MT5_CONNECTIONS_PATH, {
+            connections,
+            updatedAt: nowIso,
+          });
+        } else {
+          await writeFileAtomically(STORE_PATH, store);
         }
 
         return {
@@ -1133,20 +1561,23 @@ async function serveFile(res, filePath, isHead, isHtmlFallback = false) {
         ? 'no-cache'
         : 'public, max-age=3600';
 
+    const content = isHead ? null : await fs.readFile(filePath);
+    const length = content ? content.byteLength : stat.size;
+
     const headers = {
       'Content-Type': contentType,
-      'Content-Length': stat.size,
+      'Content-Length': length,
       'Cache-Control': cacheControl,
-      ETag: `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`,
+      ETag: `"${length.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`,
     };
 
+    if (res.headersSent) return true;
     res.writeHead(200, headers);
     if (isHead) {
       res.end();
-      return true;
+    } else {
+      res.end(content);
     }
-    const content = await fs.readFile(filePath);
-    res.end(content);
     return true;
   } catch {
     return false;
@@ -1229,7 +1660,10 @@ server.listen(PORT, HOST, () => {
   console.log(`TradeZella server listening at http://localhost:${PORT}`);
 });
 
+let shuttingDown = false;
 function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log(`[server] Received ${signal}, shutting down gracefully...`);
   clearInterval(sseHeartbeat);
   for (const res of sseClients) {
@@ -1240,8 +1674,16 @@ function shutdown(signal) {
     }
   }
   sseClients.clear();
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(1), 5000).unref();
+  const forceTimer = setTimeout(() => {
+    server.closeAllConnections?.();
+    process.exit(1);
+  }, 5000);
+  forceTimer.unref();
+  server.close(() => {
+    clearTimeout(forceTimer);
+    process.exit(0);
+  });
+  server.closeIdleConnections?.();
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));

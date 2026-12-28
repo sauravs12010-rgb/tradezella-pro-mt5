@@ -5,10 +5,11 @@ import type {
   PropFirmPayout,
   PropFirmPhase,
   PropFirmStatus,
+  Trade,
   TradingAccount,
 } from '../types/trading';
 import { computeDashboardMetrics } from '../utils/analytics';
-import { formatCurrency, formatDate, formatPercent, formatR } from '../utils/formatters';
+import { formatCurrency, formatDate, formatPercent, formatR, toDateKey } from '../utils/formatters';
 import { clsx, h, mountModal, toast } from '../lib/dom';
 import { icon } from '../lib/icons';
 import { type AreaPoint, type ChartHandle, renderAreaChart } from '../lib/charts';
@@ -50,6 +51,10 @@ interface SimConfig {
   tradesPerDay: number;
   targetPct: number;
   maxDdPct: number;
+  drawdownType: PropDrawdownType;
+  dailyLossLimitPct: number;
+  minTradingDays: number;
+  maxConsistencyPct: number;
   seed: number;
 }
 
@@ -62,6 +67,75 @@ interface SimResult {
   bestPath: number[];
   medianPath: number[];
   worstPath: number[];
+}
+
+interface SyncedPropAccount extends PropFirmAccount {
+  isSynced: boolean;
+}
+
+function round2(val: number): number {
+  return Math.round(val * 100) / 100;
+}
+
+function syncPropAccountFromTrades(
+  acc: PropFirmAccount,
+  accounts: TradingAccount[],
+  trades: Trade[],
+): SyncedPropAccount {
+  if (!acc.accountId || !accounts.some((a) => a.id === acc.accountId)) {
+    return { ...acc, isSynced: false };
+  }
+  const closed = trades
+    .filter((t) => t.accountId === acc.accountId && t.status !== 'Open')
+    .slice()
+    .sort((a, b) => (a.closeTime ?? a.openTime).localeCompare(b.closeTime ?? b.openTime));
+
+  if (closed.length === 0) {
+    return { ...acc, isSynced: false };
+  }
+
+  let totalProfit = 0;
+  let equity = acc.accountSize;
+  let hwm = acc.accountSize;
+  const byDay = new Map<string, number>();
+
+  for (const t of closed) {
+    totalProfit += t.netPnl;
+    equity += t.netPnl;
+    if (equity > hwm) hwm = equity;
+    const dk = toDateKey(t.closeTime ?? t.openTime);
+    if (dk) {
+      byDay.set(dk, (byDay.get(dk) ?? 0) + t.netPnl);
+    }
+  }
+
+  const todayKey = toDateKey(new Date().toISOString());
+  const todayPnl = byDay.get(todayKey) ?? 0;
+  const currentDailyLoss = todayPnl < 0 ? round2(Math.abs(todayPnl)) : 0;
+  const currentDrawdown =
+    acc.drawdownType === 'Static'
+      ? round2(Math.max(0, acc.accountSize - equity))
+      : round2(Math.max(0, hwm - equity));
+  const tradingDaysCompleted = byDay.size;
+  const bestDayPnl = Math.max(0, ...byDay.values());
+  const consistencyPct =
+    totalProfit <= 0
+      ? 0
+      : Math.round(Math.min(100, Math.max(0, (bestDayPnl / totalProfit) * 100)) * 10) / 10;
+  const paidPayouts = acc.payouts
+    .filter((p) => p.status === 'Paid')
+    .reduce((sum, p) => sum + p.amount, 0);
+
+  return {
+    ...acc,
+    balance: round2(acc.accountSize + totalProfit - paidPayouts),
+    currentProfit: round2(totalProfit),
+    currentDailyLoss,
+    currentDrawdown,
+    tradingDaysCompleted,
+    consistencyPct,
+    isSynced: true,
+  };
 }
 
 function mulberry32(seed: number): () => number {
@@ -80,6 +154,9 @@ function runChallengeSimulation(cfg: SimConfig): SimResult {
   const rand = mulberry32(cfg.seed);
   const pWin = cfg.winRate / 100;
   const expectancyR = pWin * cfg.avgRR - (1 - pWin) * 1;
+  const minDays = Math.max(1, Math.round(cfg.minTradingDays));
+  const dllPct = Math.max(0, cfg.dailyLossLimitPct);
+  const maxCons = Math.max(1, Math.min(100, cfg.maxConsistencyPct));
 
   let passed = 0;
   let breached = 0;
@@ -90,23 +167,36 @@ function runChallengeSimulation(cfg: SimConfig): SimResult {
   for (let r = 0; r < runs; r += 1) {
     let equityPct = 0;
     let peakPct = 0;
+    let bestDayPct = 0;
     let outcome: 'pass' | 'breach' | 'timeout' = 'timeout';
     const path: number[] = [0];
 
     for (let d = 1; d <= maxDays; d += 1) {
+      let dailyPnlPct = 0;
       for (let t = 0; t < cfg.tradesPerDay; t += 1) {
         const win = rand() < pWin;
         const delta = win ? cfg.riskPct * cfg.avgRR : -cfg.riskPct;
         equityPct += delta;
+        dailyPnlPct += delta;
         if (equityPct > peakPct) peakPct = equityPct;
-        if (peakPct - equityPct >= cfg.maxDdPct || equityPct <= -cfg.maxDdPct) {
+        const ddPct = cfg.drawdownType === 'Static' ? Math.max(0, -equityPct) : peakPct - equityPct;
+        if (ddPct >= cfg.maxDdPct) {
           outcome = 'breach';
           break;
         }
-        if (equityPct >= cfg.targetPct) {
+        if (dllPct > 0 && -dailyPnlPct >= dllPct) {
+          outcome = 'breach';
+          break;
+        }
+      }
+      if (outcome !== 'breach') {
+        if (dailyPnlPct > bestDayPct) bestDayPct = dailyPnlPct;
+        const consistencyOk =
+          maxCons >= 100 ||
+          (equityPct > 0 && (bestDayPct / equityPct) * 100 <= maxCons);
+        if (equityPct >= cfg.targetPct && d >= minDays && consistencyOk) {
           outcome = 'pass';
           totalPassDays += d;
-          break;
         }
       }
       path.push(Math.round(equityPct * 100) / 100);
@@ -140,11 +230,22 @@ function runChallengeSimulation(cfg: SimConfig): SimResult {
 function estimatePassRate(acc: PropFirmAccount): number {
   if (acc.status === 'Passed') return 100;
   if (acc.status === 'Breached') return 0;
-  if (typeof acc.passProbability === 'number') return acc.passProbability;
+  if (
+    (acc.maxDrawdown > 0 && acc.currentDrawdown >= acc.maxDrawdown) ||
+    (acc.dailyLossLimit > 0 && acc.currentDailyLoss >= acc.dailyLossLimit)
+  ) {
+    return 0;
+  }
   const targetRatio = acc.profitTarget > 0 ? Math.max(0, Math.min(1, acc.currentProfit / acc.profitTarget)) : 1;
   const ddRatio = acc.maxDrawdown > 0 ? Math.max(0, Math.min(1, acc.currentDrawdown / acc.maxDrawdown)) : 0;
+  const dllRatio = acc.dailyLossLimit > 0 ? Math.max(0, Math.min(1, acc.currentDailyLoss / acc.dailyLossLimit)) : 0;
+  const remainingDays = Math.max(0, acc.minTradingDays - acc.tradingDaysCompleted);
+  const daysPenalty = acc.minTradingDays > 0 ? Math.round((remainingDays / acc.minTradingDays) * 12) : 0;
   const consPenalty = acc.consistencyPct > acc.maxConsistencyPct ? 24 : acc.consistencyPct > acc.maxConsistencyPct * 0.85 ? 10 : 0;
-  return Math.max(5, Math.min(98, Math.round(52 + targetRatio * 42 - ddRatio * 45 - consPenalty)));
+  return Math.max(
+    5,
+    Math.min(98, Math.round(54 + targetRatio * 40 - ddRatio * 45 - dllRatio * 20 - daysPenalty - consPenalty)),
+  );
 }
 
 function statusBadgeClass(status: PropFirmStatus): string {
@@ -184,12 +285,21 @@ let simConfig: SimConfig = {
   tradesPerDay: 2,
   targetPct: 8,
   maxDdPct: 5,
+  drawdownType: 'Trailing',
+  dailyLossLimitPct: 3,
+  minTradingDays: 5,
+  maxConsistencyPct: 50,
   seed: 4201,
 };
 
 export function renderPropFirmPage(container: HTMLElement): () => void {
   const chartHandles: ChartHandle[] = [];
+  let pendingRafId: number | null = null;
   const destroyCharts = () => {
+    if (pendingRafId !== null) {
+      cancelAnimationFrame(pendingRafId);
+      pendingRafId = null;
+    }
     while (chartHandles.length > 0) {
       chartHandles.pop()?.destroy();
     }
@@ -295,31 +405,64 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
             className: 'tz-btn tz-btn-primary',
             onClick: () => {
               const program = programIn.value.trim() || `${firmSel.value} Evaluation`;
-              const payload: PropFirmAccount = {
+              const rawSize = sizeIn.value.trim();
+              const parsedSize = rawSize !== '' && Number.isFinite(Number(rawSize)) ? Number(rawSize) : 100000;
+              const accountSize = Math.max(5000, parsedSize);
+              const rawBal = balanceIn.value.trim();
+              const balance = rawBal !== '' && Number.isFinite(Number(rawBal)) ? Number(rawBal) : accountSize;
+              const rawMinDays = minDaysIn.value.trim();
+              const minTradingDays = Math.max(
+                1,
+                Math.min(30, rawMinDays !== '' && Number.isFinite(Number(rawMinDays)) ? Math.round(Number(rawMinDays)) : 5),
+              );
+              const rawDaysDone = daysDoneIn.value.trim();
+              const tradingDaysCompleted = Math.max(
+                0,
+                Math.min(100, rawDaysDone !== '' && Number.isFinite(Number(rawDaysDone)) ? Math.round(Number(rawDaysDone)) : 0),
+              );
+              const rawMaxCons = maxConsIn.value.trim();
+              const maxConsistencyPct = Math.max(
+                10,
+                Math.min(100, rawMaxCons !== '' && Number.isFinite(Number(rawMaxCons)) ? Number(rawMaxCons) : 40),
+              );
+              const rawProfit = profitIn.value.trim();
+              const rawTarget = targetIn.value.trim();
+              const rawDll = dllIn.value.trim();
+              const rawCurDll = curDllIn.value.trim();
+              const rawMaxDd = maxDdIn.value.trim();
+              const rawCurDd = curDdIn.value.trim();
+              const rawCons = consIn.value.trim();
+
+              let payload: PropFirmAccount = {
                 id: existing?.id ?? `prop-${Date.now()}`,
                 accountId: linkedSel.value || '',
                 firm: firmSel.value as PropFirmName,
                 program,
                 phase: phaseSel.value as PropFirmPhase,
                 status: statusSel.value as PropFirmStatus,
-                accountSize: Math.max(1000, Number(sizeIn.value) || 50000),
-                balance: Number(balanceIn.value) || Number(sizeIn.value) || 50000,
-                profitTarget: Math.max(0, Number(targetIn.value) || 0),
-                currentProfit: Number(profitIn.value) || 0,
-                dailyLossLimit: Math.max(0, Number(dllIn.value) || 0),
-                currentDailyLoss: Math.max(0, Number(curDllIn.value) || 0),
-                maxDrawdown: Math.max(0, Number(maxDdIn.value) || 0),
-                currentDrawdown: Math.max(0, Number(curDdIn.value) || 0),
+                accountSize,
+                balance,
+                profitTarget: Math.max(0, rawTarget !== '' && Number.isFinite(Number(rawTarget)) ? Number(rawTarget) : 0),
+                currentProfit: rawProfit !== '' && Number.isFinite(Number(rawProfit)) ? Number(rawProfit) : 0,
+                dailyLossLimit: Math.max(0, rawDll !== '' && Number.isFinite(Number(rawDll)) ? Number(rawDll) : 0),
+                currentDailyLoss: Math.max(0, rawCurDll !== '' && Number.isFinite(Number(rawCurDll)) ? Number(rawCurDll) : 0),
+                maxDrawdown: Math.max(0, rawMaxDd !== '' && Number.isFinite(Number(rawMaxDd)) ? Number(rawMaxDd) : 0),
+                currentDrawdown: Math.max(0, rawCurDd !== '' && Number.isFinite(Number(rawCurDd)) ? Number(rawCurDd) : 0),
                 drawdownType: ddTypeSel.value as PropDrawdownType,
-                minTradingDays: Math.max(1, Number(minDaysIn.value) || 4),
-                tradingDaysCompleted: Math.max(0, Number(daysDoneIn.value) || 0),
-                consistencyPct: Math.max(0, Math.min(100, Number(consIn.value) || 0)),
-                maxConsistencyPct: Math.max(1, Math.min(100, Number(maxConsIn.value) || 40)),
+                minTradingDays,
+                tradingDaysCompleted,
+                consistencyPct: Math.max(0, Math.min(100, rawCons !== '' && Number.isFinite(Number(rawCons)) ? Number(rawCons) : 0)),
+                maxConsistencyPct,
                 payouts: existing?.payouts ?? [],
                 startDate: existing?.startDate ?? new Date().toISOString().slice(0, 10),
                 resetCount: existing?.resetCount ?? 0,
                 nextPayoutEligibleDate: existing?.nextPayoutEligibleDate,
               };
+              const synced = syncPropAccountFromTrades(payload, state.accounts, state.trades);
+              if (synced.isSynced) {
+                const { isSynced: _ignored, ...cleanSynced } = synced;
+                payload = cleanSynced;
+              }
               payload.passProbability = estimatePassRate(payload);
 
               updateState((s) => {
@@ -351,7 +494,7 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
     const dateIn = h('input', {
       className: 'tz-input',
       type: 'date',
-      value: '2026-12-22',
+      value: new Date().toISOString().slice(0, 10),
     }) as HTMLInputElement;
     const methodSel = h(
       'select',
@@ -402,7 +545,11 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
               };
               updateState((s) => {
                 const target = s.propAccounts.find((p) => p.id === acc.id);
-                if (target) target.payouts.unshift(payout);
+                if (!target) return;
+                target.payouts.unshift(payout);
+                if (payout.status === 'Paid') {
+                  target.balance = round2(target.balance - payout.amount);
+                }
               });
               toast(`Recorded ${formatCurrency(amount, getState().settings.currency)} payout on ${acc.firm}`, 'success');
               modal.close();
@@ -421,6 +568,8 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
     const chartBox = h('div', { style: { width: '100%', minHeight: '220px' } });
 
     const mountSimChart = () => {
+      pendingRafId = null;
+      if (!chartBox.isConnected) return;
       const selected =
         activeSimPath === 'best'
           ? simResult.bestPath
@@ -432,7 +581,8 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
         value: val,
         tooltipLines: [
           `Target: +${simConfig.targetPct.toFixed(1)}%`,
-          `Max DD Limit: -${simConfig.maxDdPct.toFixed(1)}%`,
+          `Max DD Limit (${simConfig.drawdownType}): -${simConfig.maxDdPct.toFixed(1)}%`,
+          `Daily Loss Limit: -${simConfig.dailyLossLimitPct.toFixed(1)}%`,
         ],
       }));
       const handle = renderAreaChart(chartBox, pts, {
@@ -460,6 +610,13 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
       onChange: (val: number) => void,
     ) => {
       const valBadge = h('span', { className: 'num font-semibold text-primary text-xs' }, display);
+      const formatVal = (next: number) => {
+        if (label.includes('R:R')) return `${next.toFixed(1)}R`;
+        if (label.includes('Trades')) return `${next}/day`;
+        if (label.includes('Min Days')) return `${next}d`;
+        if (label.includes('Risk') || label.includes('Daily Loss')) return `${next.toFixed(2)}%`;
+        return `${next.toFixed(0)}%`;
+      };
       const input = h('input', {
         type: 'range',
         min: String(min),
@@ -469,8 +626,7 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
         style: { width: '100%', accentColor: 'var(--brand)', cursor: 'pointer' },
         onInput: (e: Event) => {
           const next = Number((e.target as HTMLInputElement).value);
-          valBadge.textContent =
-            label.includes('R:R') ? `${next.toFixed(1)}R` : label.includes('Trades') ? `${next}/day` : `${next.toFixed(label.includes('Risk') ? 2 : 0)}%`;
+          valBadge.textContent = formatVal(next);
         },
         onChange: (e: Event) => {
           onChange(Number((e.target as HTMLInputElement).value));
@@ -571,6 +727,34 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
               makeSlider('Target %', simConfig.targetPct, 4, 15, 1, `${simConfig.targetPct}%`, (v) => (simConfig.targetPct = v)),
               makeSlider('Max DD %', simConfig.maxDdPct, 3, 15, 1, `${simConfig.maxDdPct}%`, (v) => (simConfig.maxDdPct = v)),
             ),
+            h(
+              'div',
+              { className: 'grid grid-cols-2 gap-3' },
+              makeSlider('Daily Loss %', simConfig.dailyLossLimitPct, 1, 10, 0.5, `${simConfig.dailyLossLimitPct.toFixed(2)}%`, (v) => (simConfig.dailyLossLimitPct = v)),
+              makeSlider('Min Days', simConfig.minTradingDays, 1, 20, 1, `${simConfig.minTradingDays}d`, (v) => (simConfig.minTradingDays = v)),
+            ),
+            h(
+              'div',
+              { className: 'grid grid-cols-2 gap-3 items-end' },
+              makeSlider('Max Consistency %', simConfig.maxConsistencyPct, 20, 100, 5, `${simConfig.maxConsistencyPct}%`, (v) => (simConfig.maxConsistencyPct = v)),
+              h(
+                'label',
+                { className: 'tz-field' },
+                h('span', { className: 'text-xs text-secondary font-medium' }, 'Drawdown Type'),
+                h(
+                  'select',
+                  {
+                    className: 'tz-select tz-select-sm',
+                    onChange: (e: Event) => {
+                      simConfig.drawdownType = (e.target as HTMLSelectElement).value as PropDrawdownType;
+                      rerender();
+                    },
+                  },
+                  h('option', { value: 'Trailing', selected: simConfig.drawdownType === 'Trailing' }, 'Trailing'),
+                  h('option', { value: 'Static', selected: simConfig.drawdownType === 'Static' }, 'Static'),
+                ),
+              ),
+            ),
           ),
           // Outputs + Chart
           h(
@@ -630,11 +814,12 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
       ),
     );
 
-    requestAnimationFrame(mountSimChart);
+    if (pendingRafId !== null) cancelAnimationFrame(pendingRafId);
+    pendingRafId = requestAnimationFrame(mountSimChart);
     return card;
   };
 
-  const renderPropAccountCard = (acc: PropFirmAccount): HTMLElement => {
+  const renderPropAccountCard = (acc: SyncedPropAccount): HTMLElement => {
     const state = getState();
     const cur = state.settings.currency;
     const privacy = state.settings.privacyMode || state.settings.defaultViewMode === 'privacy';
@@ -715,6 +900,7 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
               h('span', { className: 'font-bold text-primary' }, acc.firm),
               h('span', { className: 'tz-badge tz-badge-brand' }, acc.phase),
               h('span', { className: statusBadgeClass(acc.status) }, acc.status),
+              acc.isSynced ? h('span', { className: 'tz-badge tz-badge-brand', title: 'Live-synced from linked trading account trades' }, 'Synced') : null,
             ),
             h('div', { className: 'text-xs text-muted truncate' }, acc.program),
           ),
@@ -958,13 +1144,17 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
             icon('dollar-sign', 13),
             'Record Payout',
           ),
-          acc.accountId
+          acc.accountId && state.accounts.some((a) => a.id === acc.accountId)
             ? h(
                 'button',
                 {
                   type: 'button',
                   className: 'tz-btn tz-btn-secondary tz-btn-sm',
                   onClick: () => {
+                    if (!getState().accounts.some((a) => a.id === acc.accountId)) {
+                      toast('Linked trading account no longer exists.', 'warning');
+                      return;
+                    }
                     updateFilters({ accountIds: [acc.accountId] });
                     setRoute('trades');
                   },
@@ -1013,7 +1203,7 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
     );
   };
 
-  const renderPayoutLedger = (accounts: PropFirmAccount[]): HTMLElement => {
+  const renderPayoutLedger = (accounts: SyncedPropAccount[]): HTMLElement => {
     const state = getState();
     const cur = state.settings.currency;
     const privacy = state.settings.privacyMode || state.settings.defaultViewMode === 'privacy';
@@ -1035,6 +1225,12 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
       );
     }
 
+    const nextStatusMap: Record<PropFirmPayout['status'], { next: PropFirmPayout['status']; label: string }> = {
+      Pending: { next: 'Approved', label: 'Approve' },
+      Approved: { next: 'Paid', label: 'Mark Paid' },
+      Paid: { next: 'Pending', label: 'Reopen' },
+    };
+
     return h(
       'div',
       { className: 'tz-table-wrap' },
@@ -1053,13 +1249,15 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
             h('th', null, 'Method'),
             h('th', null, 'Status'),
             h('th', { className: 'text-right' }, 'Amount'),
+            h('th', { className: 'text-right' }, 'Actions'),
           ),
         ),
         h(
           'tbody',
           null,
-          ...rows.map(({ acc, p }) =>
-            h(
+          ...rows.map(({ acc, p }) => {
+            const transition = nextStatusMap[p.status];
+            return h(
               'tr',
               null,
               h('td', { className: 'num text-muted' }, formatDate(p.date, 'medium')),
@@ -1068,8 +1266,64 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
               h('td', { className: 'text-muted' }, p.method ?? 'ACH / Wire'),
               h('td', null, h('span', { className: payoutBadgeClass(p.status) }, p.status)),
               h('td', { className: 'text-right font-bold num text-profit' }, formatCurrency(p.amount, cur, { privacy })),
-            ),
-          ),
+              h(
+                'td',
+                { className: 'text-right' },
+                h(
+                  'div',
+                  { className: 'flex items-center justify-end gap-1' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: clsx('tz-btn tz-btn-sm', p.status === 'Paid' ? 'tz-btn-ghost' : 'tz-btn-secondary'),
+                      onClick: () => {
+                        const prevStatus = p.status;
+                        const nextStatus = transition.next;
+                        updateState((s) => {
+                          const target = s.propAccounts.find((a) => a.id === acc.id);
+                          const pay = target?.payouts.find((x) => x.id === p.id);
+                          if (!target || !pay) return;
+                          pay.status = nextStatus;
+                          if (prevStatus !== 'Paid' && nextStatus === 'Paid') {
+                            target.balance = round2(target.balance - pay.amount);
+                          } else if (prevStatus === 'Paid' && nextStatus !== 'Paid') {
+                            target.balance = round2(target.balance + pay.amount);
+                          }
+                        });
+                        toast(`Payout marked ${nextStatus}.`, 'info');
+                        rerender();
+                      },
+                    },
+                    transition.label,
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'tz-btn tz-btn-ghost tz-btn-icon tz-btn-sm text-loss',
+                      title: 'Delete payout',
+                      onClick: () => {
+                        updateState((s) => {
+                          const target = s.propAccounts.find((a) => a.id === acc.id);
+                          if (!target) return;
+                          const idx = target.payouts.findIndex((x) => x.id === p.id);
+                          if (idx < 0) return;
+                          const [removed] = target.payouts.splice(idx, 1);
+                          if (removed.status === 'Paid') {
+                            target.balance = round2(target.balance + removed.amount);
+                          }
+                        });
+                        toast(`Deleted ${formatCurrency(p.amount, cur, { privacy })} payout from ${acc.firm}.`, 'info');
+                        rerender();
+                      },
+                    },
+                    icon('trash-2', 13),
+                  ),
+                ),
+              ),
+            );
+          }),
         ),
       ),
     );
@@ -1080,10 +1334,14 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
     const state = getState();
     const cur = state.settings.currency;
     const privacy = state.settings.privacyMode || state.settings.defaultViewMode === 'privacy';
-    const allProps = state.propAccounts;
+    const allProps = state.propAccounts.map((p) =>
+      syncPropAccountFromTrades(p, state.accounts, state.trades),
+    );
 
-    const totalCapital = allProps.reduce((s, p) => s + p.accountSize, 0);
-    const fundedCount = allProps.filter((p) => p.phase === 'Funded').length;
+    const nonBreached = allProps.filter((p) => p.status !== 'Breached');
+    const totalCapital = nonBreached.reduce((s, p) => s + p.accountSize, 0);
+    const fundedCount = nonBreached.filter((p) => p.phase === 'Funded').length;
+    const evalCount = nonBreached.length - fundedCount;
     const activeCount = allProps.filter((p) => p.status === 'Active' || p.status === 'Warning').length;
     const paidPayouts = allProps.reduce(
       (s, p) => s + p.payouts.filter((x) => x.status === 'Paid').reduce((a, b) => a + b.amount, 0),
@@ -1093,17 +1351,21 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
       (s, p) => s + p.payouts.filter((x) => x.status !== 'Paid').reduce((a, b) => a + b.amount, 0),
       0,
     );
+    const activeProfitable = allProps.filter(
+      (p) => (p.status === 'Active' || p.status === 'Warning') && p.currentProfit > 0,
+    );
     const avgConsistency =
-      allProps.length > 0
-        ? allProps.reduce((s, p) => s + p.consistencyPct, 0) / allProps.length
+      activeProfitable.length > 0
+        ? activeProfitable.reduce((s, p) => s + p.consistencyPct, 0) / activeProfitable.length
         : 0;
     const alertsCount = allProps.filter(
       (p) =>
-        p.status === 'Warning' ||
-        p.status === 'Breached' ||
-        p.consistencyPct >= p.maxConsistencyPct * 0.8 ||
-        (p.dailyLossLimit > 0 && p.currentDailyLoss / p.dailyLossLimit >= 0.7) ||
-        (p.maxDrawdown > 0 && p.currentDrawdown / p.maxDrawdown >= 0.75),
+        p.status !== 'Passed' &&
+        (p.status === 'Warning' ||
+          p.status === 'Breached' ||
+          p.consistencyPct >= p.maxConsistencyPct * 0.8 ||
+          (p.dailyLossLimit > 0 && p.currentDailyLoss / p.dailyLossLimit >= 0.7) ||
+          (p.maxDrawdown > 0 && p.currentDrawdown / p.maxDrawdown >= 0.75)),
     ).length;
 
     const filtered = allProps.filter((p) => {
@@ -1159,7 +1421,7 @@ export function renderPropFirmPage(container: HTMLElement): () => void {
           { className: 'tz-kpi-card' },
           h('div', { className: 'tz-kpi-header' }, h('span', { className: 'tz-kpi-label' }, 'Total Capital'), h('span', { className: 'tz-kpi-icon' }, icon('building-2', 16))),
           h('div', { className: 'tz-kpi-value' }, formatCurrency(totalCapital, cur, { compact: true, privacy })),
-          h('div', { className: 'tz-kpi-meta' }, h('span', null, `${fundedCount} Funded · ${allProps.length - fundedCount} Eval`)),
+          h('div', { className: 'tz-kpi-meta' }, h('span', null, `${fundedCount} Funded · ${evalCount} Eval`)),
         ),
         h(
           'div',

@@ -23,7 +23,7 @@ export interface FormatCurrencyOptions {
 }
 
 export interface MetricFormatContext {
-  currency?: CurrencyCode;
+  currency?: CurrencyCode | (string & {});
   signed?: boolean;
   compact?: boolean;
   decimals?: number;
@@ -38,58 +38,136 @@ export interface MetricFormatContext {
   privacy?: boolean;
 }
 
+function getCurrencyMeta(currency: CurrencyCode | (string & {}) = 'USD'): {
+  code: string;
+  symbol: string;
+  rateFromUsd: number;
+  locale: string;
+  label: string;
+} {
+  const code = (currency || 'USD').toUpperCase();
+  if (code in CURRENCY_META) {
+    return { code, ...CURRENCY_META[code as CurrencyCode] };
+  }
+  return { code, symbol: `${code} `, rateFromUsd: 1, locale: 'en-US', label: code };
+}
+
 export function normalizeZero(value: number): number {
   return Math.abs(value) < 1e-9 ? 0 : value;
 }
 
-export function convertCurrency(amountUsd: number, currency: CurrencyCode = 'USD'): number {
-  if (!Number.isFinite(amountUsd)) return 0;
-  return amountUsd * CURRENCY_META[currency].rateFromUsd;
+function roundToDecimals(value: number, decimals: number): number {
+  const factor = 10 ** Math.max(0, decimals);
+  const rounded = Math.round((value + (value >= 0 ? Number.EPSILON : -Number.EPSILON)) * factor) / factor;
+  return rounded === 0 ? 0 : rounded;
+}
+
+function signForRounded(rounded: number, signed: boolean): string {
+  if (rounded < 0) return '-';
+  if (signed && rounded > 0) return '+';
+  return '';
+}
+
+export function convertCurrency(
+  amountUsd: number,
+  currency: CurrencyCode | (string & {}) = 'USD',
+): number {
+  if (!Number.isFinite(amountUsd)) return Number.NaN;
+  return amountUsd * getCurrencyMeta(currency).rateFromUsd;
+}
+
+function formatCompactMagnitude(absVal: number, currency: string): string {
+  if (currency.toUpperCase() === 'INR') {
+    if (absVal >= 1e7) return `${(absVal / 1e7).toFixed(2)}Cr`;
+    if (absVal >= 1e5) {
+      if (roundToDecimals(absVal / 1e5, 2) >= 100) return `${(absVal / 1e7).toFixed(2)}Cr`;
+      return `${(absVal / 1e5).toFixed(2)}L`;
+    }
+    if (absVal >= 1e3) {
+      if (roundToDecimals(absVal / 1e3, 1) >= 100) return `${(absVal / 1e5).toFixed(2)}L`;
+      return `${(absVal / 1e3).toFixed(1)}K`;
+    }
+    if (absVal >= 100) {
+      if (Math.round(absVal) >= 1000) return '1.0K';
+      return absVal.toFixed(0);
+    }
+    if (roundToDecimals(absVal, 2) >= 100) return '100';
+    return absVal.toFixed(2);
+  }
+
+  if (absVal >= 1e9) return `${(absVal / 1e9).toFixed(2)}B`;
+  if (absVal >= 1e6) {
+    if (roundToDecimals(absVal / 1e6, 2) >= 1000) return `${(absVal / 1e9).toFixed(2)}B`;
+    return `${(absVal / 1e6).toFixed(2)}M`;
+  }
+  if (absVal >= 1e3) {
+    const k = absVal / 1e3;
+    if (k >= 100) {
+      if (Math.round(k) >= 1000) return `${(absVal / 1e6).toFixed(2)}M`;
+      return `${k.toFixed(0)}K`;
+    }
+    if (roundToDecimals(k, 1) >= 100) return `${k.toFixed(0)}K`;
+    return `${k.toFixed(1)}K`;
+  }
+  if (absVal >= 100) {
+    if (Math.round(absVal) >= 1000) return '1.0K';
+    return absVal.toFixed(0);
+  }
+  if (roundToDecimals(absVal, 2) >= 100) return '100';
+  return absVal.toFixed(2);
+}
+
+/**
+ * Formats an amount already denominated in `currency` (no USD conversion applied).
+ */
+export function formatNativeCurrency(
+  amount: number,
+  currency: CurrencyCode | (string & {}) = 'USD',
+  options: FormatCurrencyOptions = {},
+): string {
+  if (options.privacy) return '••••';
+  if (!Number.isFinite(amount)) return '—';
+
+  const meta = getCurrencyMeta(currency);
+  const clean = normalizeZero(amount);
+  const absRaw = Math.abs(clean);
+
+  if (options.compact) {
+    const compactText = formatCompactMagnitude(absRaw, meta.code);
+    const roundedForSign = compactText === '0.00' || compactText === '0' ? 0 : clean;
+    const sign = signForRounded(roundedForSign, Boolean(options.signed));
+    return meta.code === 'EUR'
+      ? `${sign}${compactText} ${meta.symbol}`
+      : `${sign}${meta.symbol}${compactText}`;
+  }
+
+  const decimals = options.decimals ?? (absRaw >= 10000 ? 0 : 2);
+  const rounded = roundToDecimals(clean, decimals);
+  const sign = signForRounded(rounded, Boolean(options.signed));
+  const formatted = new Intl.NumberFormat(meta.locale, {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  }).format(Math.abs(rounded));
+
+  return meta.code === 'EUR'
+    ? `${sign}${formatted} ${meta.symbol}`
+    : `${sign}${meta.symbol}${formatted}`;
 }
 
 export function formatCurrency(
   amountUsd: number,
-  currency: CurrencyCode = 'USD',
+  currency: CurrencyCode | (string & {}) = 'USD',
   options: FormatCurrencyOptions = {},
 ): string {
   if (options.privacy) return '••••';
-  const meta = CURRENCY_META[currency];
-  const converted = normalizeZero(convertCurrency(amountUsd, currency));
-  const absVal = Math.abs(converted);
-  const sign = converted < 0 ? '-' : options.signed && converted > 0 ? '+' : '';
-
-  if (options.compact) {
-    return `${sign}${meta.symbol}${formatCompactMagnitude(absVal, currency)}`;
-  }
-
-  const decimals = options.decimals ?? (absVal >= 10000 ? 0 : 2);
-  const formatted = new Intl.NumberFormat(meta.locale, {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  }).format(absVal);
-
-  return `${sign}${meta.symbol}${formatted}`;
-}
-
-function formatCompactMagnitude(absVal: number, currency: CurrencyCode): string {
-  if (currency === 'INR') {
-    if (absVal >= 1e7) return `${(absVal / 1e7).toFixed(2)}Cr`;
-    if (absVal >= 1e5) return `${(absVal / 1e5).toFixed(2)}L`;
-    if (absVal >= 1e3) return `${(absVal / 1e3).toFixed(1)}K`;
-    return absVal.toFixed(absVal >= 100 ? 0 : 2);
-  }
-  if (absVal >= 1e9) return `${(absVal / 1e9).toFixed(2)}B`;
-  if (absVal >= 1e6) return `${(absVal / 1e6).toFixed(2)}M`;
-  if (absVal >= 1e3) {
-    const k = absVal / 1e3;
-    return `${k >= 100 ? k.toFixed(0) : k.toFixed(1)}K`;
-  }
-  return absVal.toFixed(absVal >= 100 ? 0 : 2);
+  if (!Number.isFinite(amountUsd)) return '—';
+  const converted = convertCurrency(amountUsd, currency);
+  return formatNativeCurrency(converted, currency, options);
 }
 
 export function formatCompactCurrency(
   amountUsd: number,
-  currency: CurrencyCode = 'USD',
+  currency: CurrencyCode | (string & {}) = 'USD',
   signed = true,
   privacy = false,
 ): string {
@@ -101,13 +179,13 @@ export function formatNumber(
   decimals = 2,
   signed = false,
 ): string {
-  if (!Number.isFinite(value)) return '0';
-  const clean = normalizeZero(value);
-  const sign = clean < 0 ? '-' : signed && clean > 0 ? '+' : '';
+  if (!Number.isFinite(value)) return '—';
+  const rounded = roundToDecimals(normalizeZero(value), decimals);
+  const sign = signForRounded(rounded, signed);
   return `${sign}${new Intl.NumberFormat('en-US', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
-  }).format(Math.abs(clean))}`;
+  }).format(Math.abs(rounded))}`;
 }
 
 export function formatPercent(
@@ -115,10 +193,10 @@ export function formatPercent(
   decimals = 2,
   signed = false,
 ): string {
-  if (!Number.isFinite(value)) return '0.00%';
-  const clean = normalizeZero(value);
-  const sign = clean < 0 ? '-' : signed && clean > 0 ? '+' : '';
-  return `${sign}${Math.abs(clean).toFixed(decimals)}%`;
+  if (!Number.isFinite(value)) return '—';
+  const rounded = roundToDecimals(normalizeZero(value), decimals);
+  const sign = signForRounded(rounded, signed);
+  return `${sign}${Math.abs(rounded).toFixed(decimals)}%`;
 }
 
 export function formatR(
@@ -126,10 +204,10 @@ export function formatR(
   decimals = 2,
   signed = true,
 ): string {
-  if (!Number.isFinite(value)) return '0.00R';
-  const clean = normalizeZero(value);
-  const sign = clean < 0 ? '-' : signed && clean > 0 ? '+' : '';
-  return `${sign}${Math.abs(clean).toFixed(decimals)}R`;
+  if (!Number.isFinite(value)) return '—';
+  const rounded = roundToDecimals(normalizeZero(value), decimals);
+  const sign = signForRounded(rounded, signed);
+  return `${sign}${Math.abs(rounded).toFixed(decimals)}R`;
 }
 
 export function formatTicks(
@@ -137,10 +215,11 @@ export function formatTicks(
   decimals = 1,
   signed = true,
 ): string {
-  if (!Number.isFinite(value)) return '0 tks';
-  const clean = normalizeZero(value);
-  const sign = clean < 0 ? '-' : signed && clean > 0 ? '+' : '';
-  const body = Number.isInteger(clean) ? Math.abs(clean).toString() : Math.abs(clean).toFixed(decimals);
+  if (!Number.isFinite(value)) return '—';
+  const rounded = roundToDecimals(normalizeZero(value), decimals);
+  const sign = signForRounded(rounded, signed);
+  const absRounded = Math.abs(rounded);
+  const body = Number.isInteger(absRounded) ? absRounded.toString() : absRounded.toFixed(decimals);
   return `${sign}${body} tks`;
 }
 
@@ -149,10 +228,10 @@ export function formatPips(
   decimals = 1,
   signed = true,
 ): string {
-  if (!Number.isFinite(value)) return '0.0 pips';
-  const clean = normalizeZero(value);
-  const sign = clean < 0 ? '-' : signed && clean > 0 ? '+' : '';
-  return `${sign}${Math.abs(clean).toFixed(decimals)} pips`;
+  if (!Number.isFinite(value)) return '—';
+  const rounded = roundToDecimals(normalizeZero(value), decimals);
+  const sign = signForRounded(rounded, signed);
+  return `${sign}${Math.abs(rounded).toFixed(decimals)} pips`;
 }
 
 export function formatPoints(
@@ -160,10 +239,24 @@ export function formatPoints(
   decimals = 2,
   signed = true,
 ): string {
-  if (!Number.isFinite(value)) return '0.00 pts';
-  const clean = normalizeZero(value);
-  const sign = clean < 0 ? '-' : signed && clean > 0 ? '+' : '';
-  return `${sign}${Math.abs(clean).toFixed(decimals)} pts`;
+  if (!Number.isFinite(value)) return '—';
+  const rounded = roundToDecimals(normalizeZero(value), decimals);
+  const sign = signForRounded(rounded, signed);
+  return `${sign}${Math.abs(rounded).toFixed(decimals)} pts`;
+}
+
+const FX_CODES = new Set([
+  'USD', 'EUR', 'GBP', 'JPY', 'AUD', 'NZD', 'CAD', 'CHF',
+  'XAU', 'XAG', 'XPT', 'XPD',
+  'SGD', 'HKD', 'SEK', 'NOK', 'DKK', 'ZAR', 'MXN', 'PLN', 'TRY', 'CNH', 'CNY', 'INR',
+]);
+
+function normalizeSymbolForPrice(raw: string): string {
+  let sym = raw.trim().toUpperCase().replace(/[.#+].*$/, '').replace(/[\/\-_\s]/g, '');
+  if (sym.length === 7 && FX_CODES.has(sym.slice(0, 3)) && FX_CODES.has(sym.slice(3, 6))) {
+    sym = sym.slice(0, 6);
+  }
+  return sym;
 }
 
 export function formatPrice(
@@ -171,21 +264,36 @@ export function formatPrice(
   symbolOrAssetClass?: string | AssetClass,
 ): string {
   if (!Number.isFinite(price)) return '—';
-  const s = (symbolOrAssetClass ?? '').toUpperCase();
+  const s = symbolOrAssetClass ? normalizeSymbolForPrice(symbolOrAssetClass) : '';
+  const isSixLetterFx =
+    s.length === 6 &&
+    FX_CODES.has(s.slice(0, 3)) &&
+    FX_CODES.has(s.slice(3, 6)) &&
+    s.slice(0, 3) !== s.slice(3, 6);
+
   let decimals = 2;
-  if (s === 'FOREX' || s === 'EURUSD' || s === 'GBPUSD' || s === 'AUDUSD' || s === 'USDCAD') {
-    decimals = 5;
-  } else if (s === 'USDJPY' || s === 'EURJPY') {
-    decimals = 3;
-  } else if (s === 'BTCUSD' || s === 'ETHUSD' || s === 'XAUUSD' || s === 'NQ' || s === 'ES' || s === 'MNQ' || s === 'MES') {
+  if (s === 'XAUUSD' || s === 'XAU') {
     decimals = 2;
+  } else if (s === 'XAGUSD' || s === 'XAG') {
+    decimals = 3;
+  } else if (s.endsWith('JPY') && (s === 'JPY' || isSixLetterFx || s.length === 6)) {
+    decimals = 3;
+  } else if (s === 'FOREX' || isSixLetterFx) {
+    decimals = 5;
+  } else if (s === 'BTCUSD' || s === 'ETHUSD' || s === 'NQ' || s === 'ES' || s === 'MNQ' || s === 'MES' || s === 'YM' || s === 'RTY') {
+    decimals = 2;
+  } else if (Math.abs(price) > 0 && Math.abs(price) < 0.01) {
+    const exp = Math.floor(Math.log10(Math.abs(price)));
+    decimals = Math.min(8, Math.max(4, -exp + 2));
   } else if (Math.abs(price) < 5 && price !== 0) {
     decimals = 4;
   }
+
+  const clean = roundToDecimals(normalizeZero(price), decimals);
   return new Intl.NumberFormat('en-US', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
-  }).format(price);
+  }).format(clean);
 }
 
 /**
@@ -213,7 +321,8 @@ export function formatMetric(
       });
 
     case 'percentage': {
-      const pct = context.pct ?? context.roiPct ?? trade?.roiPct ?? value;
+      const pct = context.pct ?? context.roiPct ?? trade?.roiPct;
+      if (pct === undefined || !Number.isFinite(pct)) return '—';
       return formatPercent(pct, context.decimals ?? 2, signed);
     }
 
@@ -221,23 +330,27 @@ export function formatMetric(
       let r = context.realizedR ?? trade?.realizedR;
       if (r === undefined) {
         const risk = context.initialRisk ?? trade?.initialRisk;
-        r = risk && risk > 0 ? value / risk : value;
+        r = risk && risk > 0 && Number.isFinite(value) ? value / risk : undefined;
       }
+      if (r === undefined || !Number.isFinite(r)) return '—';
       return formatR(r, context.decimals ?? 2, signed);
     }
 
     case 'ticks': {
-      const ticks = context.ticks ?? trade?.ticks ?? value;
+      const ticks = context.ticks ?? trade?.ticks;
+      if (ticks === undefined || !Number.isFinite(ticks)) return '—';
       return formatTicks(ticks, context.decimals ?? 1, signed);
     }
 
     case 'pips': {
-      const pips = context.pips ?? trade?.pips ?? value;
+      const pips = context.pips ?? trade?.pips;
+      if (pips === undefined || !Number.isFinite(pips)) return '—';
       return formatPips(pips, context.decimals ?? 1, signed);
     }
 
     case 'points': {
-      const points = context.points ?? trade?.points ?? value;
+      const points = context.points ?? trade?.points;
+      if (points === undefined || !Number.isFinite(points)) return '—';
       return formatPoints(points, context.decimals ?? 2, signed);
     }
 
@@ -251,9 +364,11 @@ export function formatMetric(
 }
 
 export function formatDuration(minutes: number): string {
-  if (!Number.isFinite(minutes) || minutes <= 0) return '<1m';
+  if (!Number.isFinite(minutes)) return '—';
+  if (minutes <= 0) return '0m';
   if (minutes < 1) {
     const secs = Math.max(1, Math.round(minutes * 60));
+    if (secs >= 60) return '1m';
     return `${secs}s`;
   }
   const rounded = Math.round(minutes);
@@ -262,19 +377,120 @@ export function formatDuration(minutes: number): string {
   const hours = Math.floor((rounded % 1440) / 60);
   const mins = rounded % 60;
   if (days > 0) {
-    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+    const parts = [`${days}d`];
+    if (hours > 0) parts.push(`${hours}h`);
+    if (mins > 0) parts.push(`${mins}m`);
+    return parts.join(' ');
   }
   return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
 }
 
+function isDateOnlyString(str: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(str.trim());
+}
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  return (
+    !Number.isNaN(check.getTime()) &&
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  );
+}
+
 function parseDateSafe(isoOrDate: string): Date | null {
   if (!isoOrDate) return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(isoOrDate)) {
-    const [y, m, d] = isoOrDate.split('-').map(Number);
+  const trimmed = isoOrDate.trim();
+  if (!trimmed) return null;
+
+  const dateOnlyMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnlyMatch) {
+    const y = Number(dateOnlyMatch[1]);
+    const m = Number(dateOnlyMatch[2]);
+    const d = Number(dateOnlyMatch[3]);
+    if (!isValidCalendarDate(y, m, d)) return null;
     return new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
   }
-  const d = new Date(isoOrDate);
+
+  const isoPrefix = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[T ]/);
+  if (isoPrefix) {
+    const y = Number(isoPrefix[1]);
+    const m = Number(isoPrefix[2]);
+    const d = Number(isoPrefix[3]);
+    if (!isValidCalendarDate(y, m, d)) return null;
+  }
+
+  const d = new Date(trimmed);
   return Number.isNaN(d.getTime()) ? null : d;
+}
+
+const NY_TIME_12H = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  hour: 'numeric',
+  minute: '2-digit',
+  hour12: true,
+});
+
+const NY_TIME_24H = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+const NY_DATETIME_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  hour12: true,
+});
+
+const NY_DATEKEY_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+const NY_DATE_SHORT_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  month: 'short',
+  day: 'numeric',
+});
+
+const NY_DATE_MEDIUM_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+});
+
+const NY_DATE_WEEKDAY_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  weekday: 'short',
+  month: 'short',
+  day: 'numeric',
+});
+
+const NY_DATE_LONG_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  weekday: 'long',
+  month: 'long',
+  day: 'numeric',
+  year: 'numeric',
+});
+
+function formatNyDateKeyFromDate(date: Date): string {
+  const parts = NY_DATEKEY_FMT.formatToParts(date);
+  const year = parts.find((p) => p.type === 'year')?.value ?? '';
+  const month = parts.find((p) => p.type === 'month')?.value ?? '';
+  const day = parts.find((p) => p.type === 'day')?.value ?? '';
+  if (!year || !month || !day) return '';
+  return `${year}-${month}-${day}`;
 }
 
 export function formatDate(
@@ -282,65 +498,48 @@ export function formatDate(
   style: 'short' | 'medium' | 'long' | 'iso' | 'weekday' = 'medium',
 ): string {
   const date = parseDateSafe(isoOrDate);
-  if (!date) return isoOrDate || '—';
+  if (!date) return '—';
 
   if (style === 'iso') {
-    const y = date.getUTCFullYear();
-    const m = String(date.getUTCMonth() + 1).padStart(2, '0');
-    const d = String(date.getUTCDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
+    return isDateOnlyString(isoOrDate)
+      ? isoOrDate.trim()
+      : formatNyDateKeyFromDate(date) || '—';
   }
-  if (style === 'weekday') {
-    return new Intl.DateTimeFormat('en-US', {
-      weekday: 'short',
-      month: 'short',
-      day: 'numeric',
-      timeZone: 'UTC',
-    }).format(date);
-  }
-  if (style === 'short') {
-    return new Intl.DateTimeFormat('en-US', {
-      month: 'short',
-      day: 'numeric',
-      timeZone: 'UTC',
-    }).format(date);
-  }
-  if (style === 'long') {
-    return new Intl.DateTimeFormat('en-US', {
-      weekday: 'long',
-      month: 'long',
-      day: 'numeric',
-      year: 'numeric',
-      timeZone: 'UTC',
-    }).format(date);
-  }
-  return new Intl.DateTimeFormat('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    timeZone: 'UTC',
-  }).format(date);
+  if (style === 'weekday') return NY_DATE_WEEKDAY_FMT.format(date);
+  if (style === 'short') return NY_DATE_SHORT_FMT.format(date);
+  if (style === 'long') return NY_DATE_LONG_FMT.format(date);
+  return NY_DATE_MEDIUM_FMT.format(date);
 }
 
 export function formatTime(iso: string, use24h = false): string {
+  if (!iso || isDateOnlyString(iso)) return '—';
   const date = parseDateSafe(iso);
   if (!date) return '—';
-  // Display in UTC-5 (ET) for trading market consistency
-  const etMs = date.getTime() - 5 * 3600 * 1000;
-  const et = new Date(etMs);
-  const hh = et.getUTCHours();
-  const mm = String(et.getUTCMinutes()).padStart(2, '0');
+
   if (use24h) {
-    return `${String(hh).padStart(2, '0')}:${mm}`;
+    const parts = NY_TIME_24H.formatToParts(date);
+    const rawHour = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
+    const hh = String(rawHour % 24).padStart(2, '0');
+    const mm = parts.find((p) => p.type === 'minute')?.value ?? '00';
+    return `${hh}:${mm}`;
   }
-  const period = hh >= 12 ? 'PM' : 'AM';
-  const h12 = hh % 12 === 0 ? 12 : hh % 12;
-  return `${h12}:${mm} ${period}`;
+  return NY_TIME_12H.format(date);
 }
 
 export function formatDateTime(iso: string): string {
   if (!iso) return '—';
-  return `${formatDate(iso, 'short')}, ${formatTime(iso)}`;
+  const date = parseDateSafe(iso);
+  if (!date) return '—';
+  if (isDateOnlyString(iso)) {
+    return NY_DATE_SHORT_FMT.format(date);
+  }
+  const parts = NY_DATETIME_FMT.formatToParts(date);
+  const month = parts.find((p) => p.type === 'month')?.value ?? '';
+  const day = parts.find((p) => p.type === 'day')?.value ?? '';
+  const hour = parts.find((p) => p.type === 'hour')?.value ?? '';
+  const minute = parts.find((p) => p.type === 'minute')?.value ?? '';
+  const dayPeriod = parts.find((p) => p.type === 'dayPeriod')?.value ?? '';
+  return `${month} ${day}, ${hour}:${minute} ${dayPeriod}`;
 }
 
 export function getPnlColorClass(value: number, breakevenThreshold = 0): string {
@@ -350,19 +549,20 @@ export function getPnlColorClass(value: number, breakevenThreshold = 0): string 
 }
 
 export function formatProfitFactor(pf: number): string {
-  if (!Number.isFinite(pf) || pf >= 99) return '∞';
-  return pf.toFixed(2);
+  if (Number.isNaN(pf) || pf === -Infinity) return '—';
+  if (pf === Infinity || pf >= 99.99) return '∞';
+  const rounded = roundToDecimals(normalizeZero(pf), 2);
+  return rounded.toFixed(2);
 }
 
 export function toDateKey(iso: string): string {
   if (!iso) return '';
-  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
-  // Shift to ET (UTC-5) so late-evening US trades stay on the right session day
-  const et = new Date(d.getTime() - 5 * 3600 * 1000);
-  const y = et.getUTCFullYear();
-  const m = String(et.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(et.getUTCDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  const trimmed = iso.trim();
+  if (!trimmed) return '';
+  if (isDateOnlyString(trimmed)) {
+    return parseDateSafe(trimmed) ? trimmed : '';
+  }
+  const d = parseDateSafe(trimmed);
+  if (!d) return '';
+  return formatNyDateKeyFromDate(d);
 }

@@ -125,6 +125,10 @@ export interface ComboChartOptions {
   barFormatter?: (value: number) => string;
   /** Formatter for cumulative line values. */
   lineFormatter?: (value: number) => string;
+  /** Compact left Y-axis tick formatter for bar values. Falls back to barFormatter or defaultCompactFmt. */
+  barTickFormatter?: (value: number) => string;
+  /** Compact right Y-axis tick formatter for line values. Falls back to lineFormatter or defaultCompactFmt. */
+  lineTickFormatter?: (value: number) => string;
   /** Label for bar series in tooltip & legend. Defaults to 'Daily P&L'. */
   barLabel?: string;
   /** Label for line series in tooltip & legend. Defaults to 'Cumulative'. */
@@ -336,11 +340,39 @@ export function resolveCssVar(name: string, fallback: string, el?: HTMLElement |
   return val || fallback;
 }
 
-function isDarkMode(el?: HTMLElement | null): boolean {
-  if (typeof document === 'undefined') return false;
-  const themed = el?.closest?.('[data-theme]') ?? document.documentElement;
-  const attr = themed.getAttribute?.('data-theme');
-  return attr === 'dark';
+const SAFE_HEX_RE = /^#[0-9a-fA-F]{3,8}$/;
+const SAFE_NAMED_COLOR_RE = /^[a-zA-Z]{2,32}$/;
+const SAFE_FUNC_COLOR_RE =
+  /^(?:rgba?|hsla?)\(\s*[\d.+\-]+%?(?:[\s,]+[\d.+\-]+(?:%|deg|rad|grad|turn)?){2}(?:\s*[,/]\s*[\d.+\-]+%?)?\s*\)$/;
+const SAFE_VAR_NAME_RE = /^--[a-zA-Z0-9_-]+$/;
+
+function safeCssColor(color: string | undefined, fallback: string): string {
+  if (!color || typeof color !== 'string') return fallback;
+  const trimmed = color.trim();
+  if (
+    SAFE_HEX_RE.test(trimmed) ||
+    SAFE_NAMED_COLOR_RE.test(trimmed) ||
+    SAFE_FUNC_COLOR_RE.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('var(') && trimmed.endsWith(')')) {
+    const inner = trimmed.slice(4, -1);
+    const commaIdx = inner.indexOf(',');
+    if (commaIdx === -1) {
+      if (SAFE_VAR_NAME_RE.test(inner.trim())) return trimmed;
+    } else {
+      const name = inner.slice(0, commaIdx).trim();
+      const fb = inner.slice(commaIdx + 1).trim();
+      if (
+        SAFE_VAR_NAME_RE.test(name) &&
+        (SAFE_HEX_RE.test(fb) || SAFE_NAMED_COLOR_RE.test(fb) || SAFE_FUNC_COLOR_RE.test(fb))
+      ) {
+        return trimmed;
+      }
+    }
+  }
+  return fallback;
 }
 
 function registerCleanup(container: HTMLElement, fn: () => void): void {
@@ -477,10 +509,11 @@ function buildTooltipHtml(
     };">${escapeHtml(title)}</div>`,
   );
   if (primary) {
+    const safeColor = safeCssColor(primary.color, 'var(--text-primary,#111827)');
     parts.push(
-      `<div style="font-weight:700;font-size:13px;font-variant-numeric:tabular-nums;color:${
-        primary.color ?? 'var(--text-primary,#111827)'
-      };">${escapeHtml(primary.text)}</div>`,
+      `<div style="font-weight:700;font-size:13px;font-variant-numeric:tabular-nums;color:${safeColor};">${escapeHtml(
+        primary.text,
+      )}</div>`,
     );
   }
   if (lines && lines.length > 0) {
@@ -506,6 +539,11 @@ function clamp(v: number, min: number, max: number): number {
  */
 export function niceTicks(minVal: number, maxVal: number, targetCount = 5): number[] {
   if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) return [0];
+  if (minVal > maxVal) {
+    const tmp = minVal;
+    minVal = maxVal;
+    maxVal = tmp;
+  }
   if (minVal === maxVal) {
     if (minVal === 0) return [-1, 0, 1];
     const span = Math.abs(minVal) * 0.25 || 1;
@@ -611,6 +649,12 @@ function buildStepPath(pts: { x: number; y: number }[]): string {
 }
 
 function renderEmpty(container: HTMLElement, message: string, height: number): void {
+  const prev = cleanupRegistry.get(container);
+  if (prev) {
+    cleanupRegistry.delete(container);
+    prev();
+  }
+  hideChartTooltip();
   container.innerHTML = '';
   const box = document.createElement('div');
   box.textContent = message;
@@ -638,14 +682,17 @@ function mountResponsive(
 ): ChartHandle {
   let innerCleanup: (() => void) | void;
   let lastWidth = 0;
+  let hasRendered = false;
   let destroyed = false;
 
   const render = () => {
     if (destroyed) return;
     const rect = container.getBoundingClientRect();
-    const w = Math.max(minWidth, Math.round(rect.width || container.clientWidth || 360));
-    if (w === lastWidth && innerCleanup !== undefined) return;
+    const rawW = Math.round(rect.width || container.clientWidth || 360);
+    const w = Math.max(minWidth, rawW);
+    if (hasRendered && w === lastWidth) return;
     lastWidth = w;
+    hasRendered = true;
     if (innerCleanup) {
       innerCleanup();
       innerCleanup = undefined;
@@ -659,8 +706,10 @@ function mountResponsive(
   if (typeof ResizeObserver !== 'undefined') {
     ro = new ResizeObserver(() => {
       const rect = container.getBoundingClientRect();
-      const w = Math.max(minWidth, Math.round(rect.width || 0));
-      if (w > 0 && Math.abs(w - lastWidth) >= 2) {
+      const rawW = Math.round(rect.width || 0);
+      if (rawW <= 0) return;
+      const w = Math.max(minWidth, rawW);
+      if (Math.abs(w - lastWidth) >= 2) {
         render();
       }
     });
@@ -749,9 +798,13 @@ export function renderZellaRadar(
     const svgW = Math.max(220, width);
     const svgH = height;
     const cx = svgW / 2;
-    const cy = svgH / 2 + 2;
+    const labelOffset = opts.compact ? 14 : 18;
+    const topPad = opts.compact ? 26 : 32;
+    const bottomPad = opts.compact ? 42 : 46;
+    const availH = Math.max(80, svgH - topPad - bottomPad);
     const labelMargin = opts.compact ? 54 : 68;
-    const radius = Math.max(46, Math.min(cx - labelMargin, cy - 30));
+    const radius = Math.max(36, Math.min(cx - labelMargin, availH / 2));
+    const cy = topPad + availH / 2;
 
     const gradFillId = nextId('radar-fill');
     const gradStrokeId = nextId('radar-stroke');
@@ -837,7 +890,8 @@ export function renderZellaRadar(
 
     // Score polygon
     const dataPts = ZELLA_AXES.map((axis, i) => {
-      const raw = clamp(Number(components[axis.key] ?? 0), 0, 100);
+      const num = Number(components[axis.key]);
+      const raw = clamp(Number.isFinite(num) ? num : 0, 0, 100);
       return { axis, value: raw, pt: pointAt(i, Math.max(0.04, raw / 100)) };
     });
 
@@ -856,7 +910,6 @@ export function renderZellaRadar(
     dataPts.forEach((d, i) => {
       const labelText = opts.labels?.[d.axis.key] ?? d.axis.label;
       const lp = pointAt(i, 1.0);
-      const labelOffset = opts.compact ? 14 : 18;
       const lx = lp.x + Math.cos(lp.angle) * labelOffset;
       const ly = lp.y + Math.sin(lp.angle) * labelOffset;
       const cos = Math.cos(lp.angle);
@@ -966,7 +1019,7 @@ export function renderZellaRadar(
     if (showBar) {
       const barWrap = document.createElement('div');
       Object.assign(barWrap.style, {
-        marginTop: opts.compact ? '4px' : '8px',
+        marginTop: opts.compact ? '6px' : '10px',
         paddingTop: '8px',
         borderTop: '1px solid var(--border-subtle, #f0f2f5)',
       });
@@ -1075,6 +1128,13 @@ export function renderAreaChart(
   const curve = opts.curve ?? 'smooth';
   const strokeWidth = opts.strokeWidth ?? 2;
 
+  const customStroke = opts.strokeColor
+    ? safeCssColor(opts.strokeColor, 'var(--brand, #5b4af6)')
+    : undefined;
+  const customFill = opts.fillColor
+    ? safeCssColor(opts.fillColor, customStroke ?? 'var(--brand, #5b4af6)')
+    : undefined;
+
   return mountResponsive(container, (width) => {
     container.innerHTML = '';
 
@@ -1087,19 +1147,46 @@ export function renderAreaChart(
     const plotW = Math.max(40, width - pad.left - pad.right);
     const plotH = Math.max(40, height - pad.top - pad.bottom);
 
+    let optYMin = opts.yMin !== undefined && Number.isFinite(opts.yMin) ? opts.yMin : undefined;
+    let optYMax = opts.yMax !== undefined && Number.isFinite(opts.yMax) ? opts.yMax : undefined;
+    if (optYMin !== undefined && optYMax !== undefined && optYMin > optYMax) {
+      const tmp = optYMin;
+      optYMin = optYMax;
+      optYMax = tmp;
+    }
+
     const values = points.map((p) => (Number.isFinite(p.value) ? p.value : 0));
     let dataMin = Math.min(...values, showZero || opts.drawdownMode ? 0 : Infinity);
     let dataMax = Math.max(...values, showZero || opts.drawdownMode ? 0 : -Infinity);
-    if (opts.yMin !== undefined) dataMin = opts.yMin;
-    if (opts.yMax !== undefined) dataMax = opts.yMax;
+    if (optYMin !== undefined) dataMin = optYMin;
+    if (optYMax !== undefined) dataMax = optYMax;
+    if (dataMin > dataMax) {
+      const tmp = dataMin;
+      dataMin = dataMax;
+      dataMax = tmp;
+    }
     if (dataMin === dataMax) {
-      dataMin -= 100;
-      dataMax += 100;
+      if (opts.drawdownMode && dataMin === 0) {
+        if (optYMin === undefined && optYMax === undefined) {
+          dataMin = -100;
+          dataMax = 0;
+        } else if (optYMin === undefined) {
+          dataMin = -100;
+        } else if (optYMax === undefined) {
+          dataMax = dataMin + 100;
+        } else {
+          dataMin -= 100;
+        }
+      } else {
+        dataMin -= 100;
+        dataMax += 100;
+      }
     }
 
-    const ticks = niceTicks(dataMin, dataMax, height < 140 ? 3 : 5);
-    const yMin = opts.yMin !== undefined ? opts.yMin : Math.min(ticks[0], dataMin);
-    const yMax = opts.yMax !== undefined ? opts.yMax : Math.max(ticks[ticks.length - 1], dataMax);
+    const rawTicks = niceTicks(dataMin, dataMax, height < 140 ? 3 : 5);
+    const ticks = rawTicks.length > 0 ? rawTicks : [dataMin, dataMax];
+    const yMin = optYMin !== undefined ? optYMin : Math.min(ticks[0], dataMin);
+    const yMax = optYMax !== undefined ? optYMax : Math.max(ticks[ticks.length - 1], dataMax);
     const ySpan = yMax - yMin || 1;
 
     const xOf = (i: number) =>
@@ -1142,12 +1229,12 @@ export function renderAreaChart(
       y2: String(pad.top + plotH),
     });
 
-    if (opts.strokeColor) {
-      const baseColor = opts.fillColor ?? opts.strokeColor;
+    if (customStroke) {
+      const baseColor = customFill ?? customStroke;
       fillGrad.appendChild(svgEl('stop', { offset: '0%', 'stop-color': baseColor, 'stop-opacity': opts.drawdownMode ? '0.02' : '0.24' }));
       fillGrad.appendChild(svgEl('stop', { offset: '100%', 'stop-color': baseColor, 'stop-opacity': opts.drawdownMode ? '0.28' : '0.01' }));
-      strokeGrad.appendChild(svgEl('stop', { offset: '0%', 'stop-color': opts.strokeColor }));
-      strokeGrad.appendChild(svgEl('stop', { offset: '100%', 'stop-color': opts.strokeColor }));
+      strokeGrad.appendChild(svgEl('stop', { offset: '0%', 'stop-color': customStroke }));
+      strokeGrad.appendChild(svgEl('stop', { offset: '100%', 'stop-color': customStroke }));
     } else if (dataMin >= 0) {
       // Strictly positive
       fillGrad.appendChild(svgEl('stop', { offset: '0%', 'stop-color': 'var(--profit, #10b981)', 'stop-opacity': '0.26' }));
@@ -1225,7 +1312,7 @@ export function renderAreaChart(
       );
     }
 
-    const coords = points.map((p, i) => ({ x: xOf(i), y: yOf(p.value) }));
+    const coords = points.map((_p, i) => ({ x: xOf(i), y: yOf(values[i]) }));
     const linePath =
       curve === 'linear'
         ? buildLinearPath(coords)
@@ -1233,7 +1320,7 @@ export function renderAreaChart(
           ? buildStepPath(coords)
           : buildMonotonePath(coords);
 
-    const anchorY = opts.drawdownMode ? pad.top : zeroY;
+    const anchorY = zeroY;
     const areaPath =
       coords.length === 1
         ? ''
@@ -1253,13 +1340,14 @@ export function renderAreaChart(
         'stroke-linejoin': 'round',
       }),
     );
+    svg.appendChild(chartG);
 
-    // Terminal dot marker
+    // Terminal dot marker (outside clipPath so right half is never clipped)
     const lastPt = coords[coords.length - 1];
-    const lastVal = points[points.length - 1].value;
+    const lastVal = values[values.length - 1];
     const endColor =
-      opts.strokeColor ?? (lastVal >= 0 ? 'var(--profit, #10b981)' : 'var(--loss, #ef4444)');
-    chartG.appendChild(
+      customStroke ?? (lastVal >= 0 ? 'var(--profit, #10b981)' : 'var(--loss, #ef4444)');
+    svg.appendChild(
       svgEl('circle', {
         cx: lastPt.x.toFixed(1),
         cy: lastPt.y.toFixed(1),
@@ -1269,17 +1357,24 @@ export function renderAreaChart(
         'stroke-width': '1.6',
       }),
     );
-    svg.appendChild(chartG);
 
     // X-axis ticks
     if (showAxes) {
       const maxX = Math.max(2, Math.floor(plotW / 72));
       const idxs = pickTickIndices(points.length, maxX);
       for (const idx of idxs) {
+        const anchor =
+          points.length === 1
+            ? 'middle'
+            : idx === 0
+              ? 'start'
+              : idx === points.length - 1
+                ? 'end'
+                : 'middle';
         const lbl = svgEl('text', {
           x: xOf(idx).toFixed(1),
           y: height - 6,
-          'text-anchor': idx === 0 ? 'start' : idx === points.length - 1 ? 'end' : 'middle',
+          'text-anchor': anchor,
           fill: 'var(--text-muted, #6b7280)',
           'font-size': '10.5',
           style: 'font-variant-numeric:tabular-nums;',
@@ -1335,15 +1430,17 @@ export function renderAreaChart(
 
       const onMove = (ev: MouseEvent) => {
         const rect = svg.getBoundingClientRect();
-        const mx = ev.clientX - rect.left;
+        const scaleX = rect.width > 0 ? width / rect.width : 1;
+        const mx = (ev.clientX - rect.left) * scaleX;
         const frac = clamp((mx - pad.left) / plotW, 0, 1);
         const idx =
           points.length === 1 ? 0 : Math.round(frac * (points.length - 1));
         const pt = points[idx];
+        const val = values[idx];
         const c = coords[idx];
         const ptColor =
-          opts.strokeColor ??
-          (pt.value >= 0 ? 'var(--profit-strong, #059669)' : 'var(--loss-strong, #dc2626)');
+          customStroke ??
+          (val >= 0 ? 'var(--profit-strong, #059669)' : 'var(--loss-strong, #dc2626)');
 
         crossLine.setAttribute('x1', c.x.toFixed(1));
         crossLine.setAttribute('x2', c.x.toFixed(1));
@@ -1360,7 +1457,7 @@ export function renderAreaChart(
         showTooltip(
           ev.clientX,
           ev.clientY,
-          buildTooltipHtml(pt.label, { text: fmt(pt.value), color: ptColor }, pt.tooltipLines),
+          buildTooltipHtml(pt.label, { text: fmt(val), color: ptColor }, pt.tooltipLines),
         );
       };
 
@@ -1508,24 +1605,25 @@ export function renderBarChart(
     const xLabelIdxs = new Set(pickTickIndices(bars.length, Math.max(2, Math.floor(plotW / 66))));
 
     bars.forEach((b, i) => {
+      const val = vals[i];
       const cx = pad.left + (i + 0.5) * slotW;
       const bx = cx - barW / 2;
-      const by = b.value >= 0 ? yOf(b.value) : zeroY;
-      const bh = Math.max(b.value === 0 ? 1.5 : 2, Math.abs(yOf(b.value) - zeroY));
-      const fill =
-        b.color ??
-        (b.value > 0
+      const by = val >= 0 ? yOf(val) : zeroY;
+      const bh = Math.max(val === 0 ? 1.5 : 2, Math.abs(yOf(val) - zeroY));
+      const defaultFill =
+        val > 0
           ? 'var(--profit, #10b981)'
-          : b.value < 0
+          : val < 0
             ? 'var(--loss, #ef4444)'
-            : 'var(--text-subtle, #9ca3af)');
-      const textColor =
-        b.color ??
-        (b.value > 0
+            : 'var(--text-subtle, #9ca3af)';
+      const defaultText =
+        val > 0
           ? 'var(--profit-strong, #059669)'
-          : b.value < 0
+          : val < 0
             ? 'var(--loss-strong, #dc2626)'
-            : 'var(--text-muted, #6b7280)');
+            : 'var(--text-muted, #6b7280)';
+      const fill = b.color ? safeCssColor(b.color, defaultFill) : defaultFill;
+      const textColor = b.color ? safeCssColor(b.color, defaultText) : defaultText;
 
       const hoverBand = svgEl('rect', {
         x: (pad.left + i * slotW).toFixed(1),
@@ -1541,11 +1639,11 @@ export function renderBarChart(
       const barEl = svgEl('path', {
         d: roundedBarPath(
           bx,
-          b.value === 0 ? zeroY - 0.75 : by,
+          val === 0 ? zeroY - 0.75 : by,
           barW,
           bh,
-          b.value === 0 ? 0 : radius,
-          b.value >= 0,
+          val === 0 ? 0 : radius,
+          val >= 0,
         ),
         fill,
         opacity: '0.9',
@@ -1589,7 +1687,7 @@ export function renderBarChart(
         showTooltip(
           ev.clientX,
           ev.clientY,
-          buildTooltipHtml(b.label, { text: fmt(b.value), color: textColor }, extraLines),
+          buildTooltipHtml(b.label, { text: fmt(val), color: textColor }, extraLines),
         );
       };
       const onLeave = () => {
@@ -1628,9 +1726,11 @@ export function renderComboBarAreaChart(
 
   const barFmt = opts.barFormatter ?? defaultNumberFmt;
   const lineFmt = opts.lineFormatter ?? defaultNumberFmt;
+  const barTickFmt = opts.barTickFormatter ?? opts.barFormatter ?? defaultCompactFmt;
+  const lineTickFmt = opts.lineTickFormatter ?? opts.lineFormatter ?? defaultCompactFmt;
   const barLabel = opts.barLabel ?? 'Daily P&L';
   const lineLabel = opts.lineLabel ?? 'Cumulative';
-  const lineColor = opts.lineColor ?? 'var(--brand, #5b4af6)';
+  const lineColor = safeCssColor(opts.lineColor, 'var(--brand, #5b4af6)');
   const showLegend = opts.showLegend ?? true;
 
   return mountResponsive(container, (width) => {
@@ -1661,8 +1761,8 @@ export function renderComboBarAreaChart(
     const plotW = Math.max(40, width - pad.left - pad.right);
     const plotH = Math.max(40, svgH - pad.top - pad.bottom);
 
-    const bVals = data.map((d) => d.barValue);
-    const lVals = data.map((d) => d.lineValue);
+    const bVals = data.map((d) => (Number.isFinite(d.barValue) ? d.barValue : 0));
+    const lVals = data.map((d) => (Number.isFinite(d.lineValue) ? d.lineValue : 0));
     const bTicks = niceTicks(Math.min(0, ...bVals), Math.max(0, ...bVals), 5);
     const bMin = Math.min(bTicks[0], ...bVals, 0);
     const bMax = Math.max(bTicks[bTicks.length - 1], ...bVals, 0);
@@ -1716,7 +1816,7 @@ export function renderComboBarAreaChart(
         'font-size': '10',
         style: 'font-variant-numeric:tabular-nums;',
       });
-      lbl.textContent = defaultCompactFmt(t);
+      lbl.textContent = barTickFmt(t);
       svg.appendChild(lbl);
     }
 
@@ -1731,7 +1831,7 @@ export function renderComboBarAreaChart(
         'font-size': '10',
         style: 'font-variant-numeric:tabular-nums;',
       });
-      lbl.textContent = defaultCompactFmt(t);
+      lbl.textContent = lineTickFmt(t);
       svg.appendChild(lbl);
     }
 
@@ -1740,6 +1840,7 @@ export function renderComboBarAreaChart(
 
     // Bars
     data.forEach((d, i) => {
+      const bv = bVals[i];
       const cx = pad.left + (i + 0.5) * slotW;
       const band = svgEl('rect', {
         x: (pad.left + i * slotW).toFixed(1),
@@ -1753,17 +1854,17 @@ export function renderComboBarAreaChart(
       hoverBands.push(band);
       svg.appendChild(band);
 
-      const by = d.barValue >= 0 ? yBar(d.barValue) : zeroBarY;
-      const bh = Math.max(1.5, Math.abs(yBar(d.barValue) - zeroBarY));
+      const by = bv >= 0 ? yBar(bv) : zeroBarY;
+      const bh = Math.max(1.5, Math.abs(yBar(bv) - zeroBarY));
       const fill =
-        d.barValue > 0
+        bv > 0
           ? 'var(--profit, #10b981)'
-          : d.barValue < 0
+          : bv < 0
             ? 'var(--loss, #ef4444)'
             : 'var(--text-subtle, #9ca3af)';
       svg.appendChild(
         svgEl('path', {
-          d: roundedBarPath(cx - barW / 2, by, barW, bh, 3, d.barValue >= 0),
+          d: roundedBarPath(cx - barW / 2, by, barW, bh, 3, bv >= 0),
           fill,
           'fill-opacity': '0.58',
           style: 'pointer-events:none;',
@@ -1785,9 +1886,9 @@ export function renderComboBarAreaChart(
     });
 
     // Cumulative curve overlay
-    const linePts = data.map((d, i) => ({
+    const linePts = data.map((_d, i) => ({
       x: pad.left + (i + 0.5) * slotW,
-      y: yLine(d.lineValue),
+      y: yLine(lVals[i]),
     }));
     const lineD = buildMonotonePath(linePts);
     const lZero = clamp(yLine(0), pad.top, pad.top + plotH);
@@ -1824,6 +1925,8 @@ export function renderComboBarAreaChart(
     svg.appendChild(activeDot);
 
     data.forEach((d, i) => {
+      const bv = bVals[i];
+      const lv = lVals[i];
       const hit = svgEl('rect', {
         x: (pad.left + i * slotW).toFixed(1),
         y: pad.top,
@@ -1838,9 +1941,9 @@ export function renderComboBarAreaChart(
         activeDot.setAttribute('cy', linePts[i].y.toFixed(1));
         activeDot.setAttribute('opacity', '1');
         const barCol =
-          d.barValue >= 0 ? 'var(--profit-strong, #059669)' : 'var(--loss-strong, #dc2626)';
+          bv >= 0 ? 'var(--profit-strong, #059669)' : 'var(--loss-strong, #dc2626)';
         const cumCol =
-          d.lineValue >= 0 ? lineColor : 'var(--loss-strong, #dc2626)';
+          lv >= 0 ? lineColor : 'var(--loss-strong, #dc2626)';
         const extra = (d.tooltipLines ?? [])
           .map((l) => `<div style="color:var(--text-muted,#6b7280);font-size:11px;margin-top:2px;">${escapeHtml(l)}</div>`)
           .join('');
@@ -1850,10 +1953,10 @@ export function renderComboBarAreaChart(
           `<div style="font-weight:600;margin-bottom:4px;">${escapeHtml(d.label)}</div>` +
             `<div style="display:flex;justify-content:space-between;gap:14px;font-size:11.5px;">` +
             `<span style="color:var(--text-muted,#6b7280);">${escapeHtml(barLabel)}</span>` +
-            `<strong style="color:${barCol};">${escapeHtml(barFmt(d.barValue))}</strong></div>` +
+            `<strong style="color:${barCol};">${escapeHtml(barFmt(bv))}</strong></div>` +
             `<div style="display:flex;justify-content:space-between;gap:14px;font-size:11.5px;margin-top:2px;">` +
             `<span style="color:var(--text-muted,#6b7280);">${escapeHtml(lineLabel)}</span>` +
-            `<strong style="color:${cumCol};">${escapeHtml(lineFmt(d.lineValue))}</strong></div>` +
+            `<strong style="color:${cumCol};">${escapeHtml(lineFmt(lv))}</strong></div>` +
             extra,
         );
       };
@@ -1909,10 +2012,13 @@ export function renderWinRateGauge(
   const showLegend = opts.showLegend ?? !compact;
   const thickness = opts.thickness ?? (compact ? 9 : 13);
 
-  const rawSum = Math.max(0, winPct) + Math.max(0, bePct) + Math.max(0, lossPct);
-  const wNorm = rawSum > 0 ? (Math.max(0, winPct) / rawSum) * 100 : 0;
-  const bNorm = rawSum > 0 ? (Math.max(0, bePct) / rawSum) * 100 : 0;
-  const lNorm = rawSum > 0 ? (Math.max(0, lossPct) / rawSum) * 100 : 0;
+  const safeWin = Number.isFinite(winPct) ? Math.max(0, winPct) : 0;
+  const safeLoss = Number.isFinite(lossPct) ? Math.max(0, lossPct) : 0;
+  const safeBe = Number.isFinite(bePct) ? Math.max(0, bePct) : 0;
+  const rawSum = safeWin + safeBe + safeLoss;
+  const wNorm = rawSum > 0 ? (safeWin / rawSum) * 100 : 0;
+  const bNorm = rawSum > 0 ? (safeBe / rawSum) * 100 : 0;
+  const lNorm = rawSum > 0 ? (safeLoss / rawSum) * 100 : 0;
 
   return mountResponsive(
     container,
@@ -1955,21 +2061,21 @@ export function renderWinRateGauge(
         {
           label: 'Wins',
           pct: wNorm,
-          rawPct: winPct,
+          rawPct: safeWin,
           count: opts.counts?.wins,
           color: 'var(--profit, #10b981)',
         },
         {
           label: 'Breakeven',
           pct: bNorm,
-          rawPct: bePct,
+          rawPct: safeBe,
           count: opts.counts?.be,
           color: 'var(--text-subtle, #9ca3af)',
         },
         {
           label: 'Losses',
           pct: lNorm,
-          rawPct: lossPct,
+          rawPct: safeLoss,
           count: opts.counts?.losses,
           color: 'var(--loss, #ef4444)',
         },
@@ -2024,7 +2130,7 @@ export function renderWinRateGauge(
         'font-weight': '800',
         style: 'font-variant-numeric:tabular-nums;',
       });
-      pctText.textContent = `${winPct.toFixed(compact ? 0 : 1)}%`;
+      pctText.textContent = `${safeWin.toFixed(compact ? 0 : 1)}%`;
       svg.appendChild(pctText);
 
       if (!compact && opts.label !== '') {
@@ -2057,9 +2163,9 @@ export function renderWinRateGauge(
         });
         const pill = (bg: string, fg: string, text: string) =>
           `<span style="padding:2px 8px;border-radius:999px;background:${bg};color:${fg};">${escapeHtml(text)}</span>`;
-        const wText = opts.counts ? `${opts.counts.wins}W` : `${winPct.toFixed(1)}% W`;
-        const bText = opts.counts ? `${opts.counts.be}BE` : `${bePct.toFixed(1)}% BE`;
-        const lText = opts.counts ? `${opts.counts.losses}L` : `${lossPct.toFixed(1)}% L`;
+        const wText = opts.counts ? `${opts.counts.wins}W` : `${safeWin.toFixed(1)}% W`;
+        const bText = opts.counts ? `${opts.counts.be}BE` : `${safeBe.toFixed(1)}% BE`;
+        const lText = opts.counts ? `${opts.counts.losses}L` : `${safeLoss.toFixed(1)}% L`;
         leg.innerHTML =
           pill('var(--profit-bg, #ecfdf5)', 'var(--profit-strong, #059669)', wText) +
           pill('var(--bg-subtle, #f1f3f9)', 'var(--text-muted, #6b7280)', bText) +
@@ -2092,8 +2198,8 @@ export function renderAvgWinLossBar(
   const compact = opts.compact ?? false;
   const showHeader = opts.showHeader ?? true;
   const showValues = opts.showValues ?? true;
-  const wVal = Math.max(0, Math.abs(avgWin));
-  const lVal = Math.max(0, Math.abs(avgLoss));
+  const wVal = Number.isFinite(avgWin) ? Math.max(0, Math.abs(avgWin)) : 0;
+  const lVal = Number.isFinite(avgLoss) ? Math.max(0, Math.abs(avgLoss)) : 0;
   const total = wVal + lVal;
   const wPct = total > 0 ? (wVal / total) * 100 : 50;
   const lPct = total > 0 ? (lVal / total) * 100 : 50;
@@ -2245,12 +2351,19 @@ export function renderScatterChart(
   return mountResponsive(container, (width) => {
     container.innerHTML = '';
 
-    const pad = { top: 16, right: 34, bottom: opts.xLabel ? 40 : 28, left: opts.yLabel ? 64 : 56 };
+    const pad = { top: 16, right: 34, bottom: opts.xLabel ? 40 : 28, left: opts.yLabel ? 72 : 56 };
     const plotW = Math.max(40, width - pad.left - pad.right);
     const plotH = Math.max(40, height - pad.top - pad.bottom);
 
-    const xs = points.map((p) => p.x);
-    const ys = points.map((p) => p.y);
+    const safeDefaultR = Math.max(0, Number.isFinite(defaultR) ? defaultR : 5.5);
+    const safePoints = points.map((p) => ({
+      point: p,
+      x: Number.isFinite(p.x) ? p.x : 0,
+      y: Number.isFinite(p.y) ? p.y : 0,
+      r: Math.max(0, p.r !== undefined && Number.isFinite(p.r) ? p.r : safeDefaultR),
+    }));
+    const xs = safePoints.map((sp) => sp.x);
+    const ys = safePoints.map((sp) => sp.y);
     const allXNonNeg = xs.every((v) => v >= 0);
     const allYNonNeg = ys.every((v) => v >= 0);
     const rawXMin = Math.min(...xs, showXZero ? 0 : Infinity);
@@ -2258,85 +2371,121 @@ export function renderScatterChart(
     const rawYMin = Math.min(...ys, showYZero ? 0 : Infinity);
     const rawYMax = Math.max(...ys, showYZero ? 0 : -Infinity);
 
+    let optXMin = opts.xMin !== undefined && Number.isFinite(opts.xMin) ? opts.xMin : undefined;
+    let optXMax = opts.xMax !== undefined && Number.isFinite(opts.xMax) ? opts.xMax : undefined;
+    if (optXMin !== undefined && optXMax !== undefined && optXMin > optXMax) {
+      const tmp = optXMin;
+      optXMin = optXMax;
+      optXMax = tmp;
+    }
+    let optYMin = opts.yMin !== undefined && Number.isFinite(opts.yMin) ? opts.yMin : undefined;
+    let optYMax = opts.yMax !== undefined && Number.isFinite(opts.yMax) ? opts.yMax : undefined;
+    if (optYMin !== undefined && optYMax !== undefined && optYMin > optYMax) {
+      const tmp = optYMin;
+      optYMin = optYMax;
+      optYMax = tmp;
+    }
+
     const xPad = (rawXMax - rawXMin || 2) * 0.08;
     const yPad = (rawYMax - rawYMin || 100) * 0.1;
 
     const looksLikeHourAxis =
-      opts.xMax === undefined &&
+      optXMax === undefined &&
       allXNonNeg &&
       rawXMax <= 24 &&
       (Boolean(opts.xLabel && /entry\s*time|hour|time\s*of\s*day/i.test(opts.xLabel)) ||
         /^\d{2}:\d{2}$/.test(xFmt(xs[0])));
 
-    const xLo =
-      opts.xMin !== undefined
-        ? opts.xMin
+    let xLo =
+      optXMin !== undefined
+        ? optXMin
         : allXNonNeg
           ? Math.max(0, rawXMin - xPad)
           : rawXMin - xPad;
-    const xHi =
-      opts.xMax !== undefined
-        ? opts.xMax
+    let xHi =
+      optXMax !== undefined
+        ? optXMax
         : looksLikeHourAxis
           ? Math.min(24, rawXMax + xPad)
           : rawXMax + xPad;
+    if (xLo > xHi) {
+      const tmp = xLo;
+      xLo = xHi;
+      xHi = tmp;
+    }
 
     let xTicks: number[];
     if (opts.xTicks && opts.xTicks.length > 0) {
       xTicks = opts.xTicks.filter(
         (t) =>
-          (opts.xMin === undefined || t >= opts.xMin - 1e-9) &&
-          (opts.xMax === undefined || t <= opts.xMax + 1e-9),
+          Number.isFinite(t) &&
+          (optXMin === undefined || t >= optXMin - 1e-9) &&
+          (optXMax === undefined || t <= optXMax + 1e-9),
       );
     } else {
       xTicks = niceTicks(xLo, xHi, Math.max(3, Math.floor(plotW / 80))).filter(
         (t) =>
-          (!allXNonNeg || opts.xMin !== undefined || t >= -1e-9) &&
+          Number.isFinite(t) &&
+          (!allXNonNeg || optXMin !== undefined || t >= -1e-9) &&
           (!looksLikeHourAxis || t <= 24 + 1e-9) &&
-          (opts.xMin === undefined || t >= opts.xMin - 1e-9) &&
-          (opts.xMax === undefined || t <= opts.xMax + 1e-9),
+          (optXMin === undefined || t >= optXMin - 1e-9) &&
+          (optXMax === undefined || t <= optXMax + 1e-9),
       );
     }
-    if (xTicks.length === 0) xTicks = [xLo, xHi];
+    if (xTicks.length === 0) {
+      const lo = optXMin !== undefined ? Math.max(xLo, optXMin) : xLo;
+      const hi = optXMax !== undefined ? Math.min(xHi, optXMax) : xHi;
+      xTicks = lo === hi ? [lo] : [lo, hi];
+    }
 
-    const yLo =
-      opts.yMin !== undefined
-        ? opts.yMin
+    let yLo =
+      optYMin !== undefined
+        ? optYMin
         : allYNonNeg
           ? Math.max(0, rawYMin - yPad)
           : rawYMin - yPad;
-    const yHi = opts.yMax !== undefined ? opts.yMax : rawYMax + yPad;
+    let yHi = optYMax !== undefined ? optYMax : rawYMax + yPad;
+    if (yLo > yHi) {
+      const tmp = yLo;
+      yLo = yHi;
+      yHi = tmp;
+    }
 
     let yTicks = niceTicks(yLo, yHi, 5).filter(
       (t) =>
-        (!allYNonNeg || opts.yMin !== undefined || t >= -1e-9) &&
-        (opts.yMin === undefined || t >= opts.yMin - 1e-9) &&
-        (opts.yMax === undefined || t <= opts.yMax + 1e-9),
+        Number.isFinite(t) &&
+        (!allYNonNeg || optYMin !== undefined || t >= -1e-9) &&
+        (optYMin === undefined || t >= optYMin - 1e-9) &&
+        (optYMax === undefined || t <= optYMax + 1e-9),
     );
-    if (yTicks.length === 0) yTicks = [yLo, yHi];
+    if (yTicks.length === 0) {
+      const lo = optYMin !== undefined ? Math.max(yLo, optYMin) : yLo;
+      const hi = optYMax !== undefined ? Math.min(yHi, optYMax) : yHi;
+      yTicks = lo === hi ? [lo] : [lo, hi];
+    }
 
     const xMin =
-      opts.xMin !== undefined
-        ? opts.xMin
+      optXMin !== undefined
+        ? optXMin
         : allXNonNeg
           ? Math.max(0, Math.min(xTicks[0], rawXMin))
           : Math.min(xTicks[0], rawXMin);
     let xMax =
-      opts.xMax !== undefined
-        ? opts.xMax
+      optXMax !== undefined
+        ? optXMax
         : looksLikeHourAxis
           ? Math.min(24, Math.max(xTicks[xTicks.length - 1], rawXMax))
           : Math.max(xTicks[xTicks.length - 1], rawXMax);
     if (xMax <= xMin) xMax = xMin + 1;
 
     const yMin =
-      opts.yMin !== undefined
-        ? opts.yMin
+      optYMin !== undefined
+        ? optYMin
         : allYNonNeg
           ? Math.max(0, Math.min(yTicks[0], rawYMin))
           : Math.min(yTicks[0], rawYMin);
     let yMax =
-      opts.yMax !== undefined ? opts.yMax : Math.max(yTicks[yTicks.length - 1], rawYMax);
+      optYMax !== undefined ? optYMax : Math.max(yTicks[yTicks.length - 1], rawYMax);
     if (yMax <= yMin) yMax = yMin + 1;
 
     const xSpan = xMax - xMin || 1;
@@ -2448,13 +2597,40 @@ export function renderScatterChart(
       svg.appendChild(xl);
     }
 
+    if (opts.yLabel) {
+      const cyLabel = pad.top + plotH / 2;
+      const yl = svgEl('text', {
+        x: '14',
+        y: cyLabel.toFixed(1),
+        'text-anchor': 'middle',
+        fill: 'var(--text-muted, #6b7280)',
+        'font-size': '11',
+        'font-weight': '600',
+        transform: `rotate(-90 14 ${cyLabel.toFixed(1)})`,
+      });
+      yl.textContent = opts.yLabel;
+      svg.appendChild(yl);
+    }
+
+    // Clip scatter points to plot rectangle
+    const clipId = nextId('scatter-clip');
+    const defs = svgEl('defs');
+    const clip = svgEl('clipPath', { id: clipId });
+    clip.appendChild(svgEl('rect', { x: pad.left, y: pad.top, width: plotW, height: plotH }));
+    defs.appendChild(clip);
+    svg.appendChild(defs);
+
+    const pointsG = svgEl('g', { 'clip-path': `url(#${clipId})` });
+    svg.appendChild(pointsG);
+
     // Points
-    points.forEach((p, idx) => {
-      const cx = xOf(p.x);
-      const cy = yOf(p.y);
-      const r = p.r ?? defaultR;
-      const color =
-        p.color ?? (p.y >= 0 ? 'var(--profit, #10b981)' : 'var(--loss, #ef4444)');
+    safePoints.forEach((sp, idx) => {
+      const p = sp.point;
+      const cx = xOf(sp.x);
+      const cy = yOf(sp.y);
+      const r = sp.r;
+      const defaultColor = sp.y >= 0 ? 'var(--profit, #10b981)' : 'var(--loss, #ef4444)';
+      const color = p.color ? safeCssColor(p.color, defaultColor) : defaultColor;
 
       const halo = svgEl('circle', {
         cx: cx.toFixed(1),
@@ -2464,7 +2640,7 @@ export function renderScatterChart(
         opacity: '0',
         style: 'pointer-events:none;transition:opacity 110ms ease;',
       });
-      svg.appendChild(halo);
+      pointsG.appendChild(halo);
 
       const dot = svgEl('circle', {
         cx: cx.toFixed(1),
@@ -2476,7 +2652,7 @@ export function renderScatterChart(
         'stroke-width': '1.4',
         style: `cursor:${opts.onPointClick ? 'pointer' : 'default'};transition:r 110ms ease, fill-opacity 110ms ease;`,
       });
-      svg.appendChild(dot);
+      pointsG.appendChild(dot);
 
       const onMove = (ev: MouseEvent) => {
         halo.setAttribute('opacity', '0.22');
@@ -2487,8 +2663,8 @@ export function renderScatterChart(
           ev.clientY,
           buildTooltipHtml(
             p.label,
-            { text: yFmt(p.y), color },
-            [`X: ${xFmt(p.x)}`, ...(p.tooltipLines ?? [])],
+            { text: yFmt(sp.y), color },
+            [`X: ${xFmt(sp.x)}`, ...(p.tooltipLines ?? [])],
           ),
         );
       };
@@ -2524,18 +2700,26 @@ export function renderHorizontalBarChart(
   items: HorizontalBarItem[],
   opts: HorizontalBarOptions = {},
 ): ChartHandle {
-  const sliced = opts.maxItems ? items.slice(0, opts.maxItems) : items;
-  if (!sliced || sliced.length === 0) {
+  const sliced = !items
+    ? []
+    : opts.maxItems !== undefined
+      ? items.slice(0, Math.max(0, opts.maxItems))
+      : items;
+  if (sliced.length === 0) {
     renderEmpty(container, opts.emptyMessage ?? 'No items to display', 140);
     return { destroy: () => undefined };
   }
 
   const fmt = opts.valueFormatter ?? defaultNumberFmt;
   const barH = opts.barHeight ?? 10;
-  const hasPos = sliced.some((i) => i.value > 0);
-  const hasNeg = sliced.some((i) => i.value < 0);
+  const normItems = sliced.map((item) => ({
+    item,
+    value: Number.isFinite(item.value) ? item.value : 0,
+  }));
+  const hasPos = normItems.some((n) => n.value > 0);
+  const hasNeg = normItems.some((n) => n.value < 0);
   const diverging = hasPos && hasNeg && !opts.absoluteMode;
-  const maxAbs = Math.max(1e-6, ...sliced.map((i) => Math.abs(i.value)));
+  const maxAbs = Math.max(1e-6, ...normItems.map((n) => Math.abs(n.value)));
 
   container.innerHTML = '';
   const list = document.createElement('div');
@@ -2550,7 +2734,7 @@ export function renderHorizontalBarChart(
 
   const cleanups: (() => void)[] = [];
 
-  sliced.forEach((item, idx) => {
+  normItems.forEach(({ item, value }, idx) => {
     const row = document.createElement('div');
     Object.assign(row.style, {
       display: 'grid',
@@ -2589,13 +2773,12 @@ export function renderHorizontalBarChart(
       overflow: 'hidden',
     });
 
-    const pct = clamp((Math.abs(item.value) / maxAbs) * 100, 1.5, 100);
-    const barColor =
-      item.color ??
-      (item.value >= 0 ? 'var(--profit, #10b981)' : 'var(--loss, #ef4444)');
-    const textColor =
-      item.color ??
-      (item.value >= 0 ? 'var(--profit-strong, #059669)' : 'var(--loss-strong, #dc2626)');
+    const pct = value === 0 ? 0 : clamp((Math.abs(value) / maxAbs) * 100, 1.5, 100);
+    const defaultBarColor = value >= 0 ? 'var(--profit, #10b981)' : 'var(--loss, #ef4444)';
+    const defaultTextColor =
+      value >= 0 ? 'var(--profit-strong, #059669)' : 'var(--loss-strong, #dc2626)';
+    const barColor = item.color ? safeCssColor(item.color, defaultBarColor) : defaultBarColor;
+    const textColor = item.color ? safeCssColor(item.color, defaultTextColor) : defaultTextColor;
 
     const fill = document.createElement('div');
     if (diverging) {
@@ -2617,8 +2800,8 @@ export function renderHorizontalBarChart(
         bottom: '0',
         background: barColor,
         width: `${halfPct.toFixed(2)}%`,
-        left: item.value >= 0 ? '50%' : `${(50 - halfPct).toFixed(2)}%`,
-        borderRadius: item.value >= 0 ? '0 999px 999px 0' : '999px 0 0 999px',
+        left: value >= 0 ? '50%' : `${(50 - halfPct).toFixed(2)}%`,
+        borderRadius: value >= 0 ? '0 999px 999px 0' : '999px 0 0 999px',
       });
     } else {
       Object.assign(fill.style, {
@@ -2641,7 +2824,7 @@ export function renderHorizontalBarChart(
       color: textColor,
       whiteSpace: 'nowrap',
     });
-    valCol.textContent = fmt(item.value);
+    valCol.textContent = fmt(value);
 
     row.appendChild(labelCol);
     row.appendChild(barTrack);
@@ -2654,7 +2837,7 @@ export function renderHorizontalBarChart(
         ev.clientY,
         buildTooltipHtml(
           item.label,
-          { text: fmt(item.value), color: textColor },
+          { text: fmt(value), color: textColor },
           item.secondary ? [item.secondary, ...(item.tooltipLines ?? [])] : item.tooltipLines,
         ),
       );
@@ -2712,13 +2895,13 @@ export function renderMiniSparkline(
   const clean = values.map((v) => (Number.isFinite(v) ? v : 0));
   const last = clean[clean.length - 1];
   const first = clean[0];
-  const stroke =
-    color ??
-    (last > first || (last === first && last > 0)
+  const defaultStroke =
+    last > first || (last === first && last > 0)
       ? 'var(--profit, #10b981)'
       : last < first || last < 0
         ? 'var(--loss, #ef4444)'
-        : 'var(--text-subtle, #9ca3af)');
+        : 'var(--text-subtle, #9ca3af)';
+  const stroke = safeCssColor(color, defaultStroke);
 
   const pad = 3;
   const innerW = safeW - pad * 2;
@@ -2758,7 +2941,8 @@ export function renderMiniSparkline(
 /* -------------------------------------------------------------------------- */
 
 function getHeatmapLevelColor(level: number): string {
-  const clamped = clamp(Math.round(level), 0, 4);
+  const safeLevel = Number.isFinite(level) ? Math.round(level) : 0;
+  const clamped = clamp(safeLevel, 0, 4);
   const defaults = ['#eef0f5', '#d7f3e6', '#8ee0bc', '#34c287', '#059669'];
   return `var(--heatmap-${clamped}, ${defaults[clamped]})`;
 }
@@ -2772,7 +2956,8 @@ export function renderProgressHeatmap(
   cells: ProgressHeatmapCell[],
   opts: ProgressHeatmapOptions = {},
 ): ChartHandle {
-  const rows = opts.rows ?? 7;
+  const rawRows = opts.rows ?? 7;
+  const rows = Math.max(1, Number.isFinite(rawRows) ? Math.floor(rawRows) : 7);
   const cellSize = opts.cellSize ?? 13;
   const gap = opts.gap ?? 3;
   const showLegend = opts.showLegend ?? true;
@@ -2841,13 +3026,14 @@ export function renderProgressHeatmap(
 
     const onMove = (ev: MouseEvent) => {
       rect.setAttribute('stroke', 'var(--brand, #5b4af6)');
+      const safeScore = Number.isFinite(cell.score) ? Math.round(cell.score) : 0;
       showTooltip(
         ev.clientX,
         ev.clientY,
         buildTooltipHtml(
           cell.date,
           {
-            text: `${Math.round(cell.score)}% adherence`,
+            text: `${safeScore}% adherence`,
             color: cell.colorLevel >= 3 ? 'var(--profit-strong, #059669)' : 'var(--text-primary, #111827)',
           },
           [cell.label],
@@ -2941,28 +3127,28 @@ export function renderYearlyHeatmap(
   let maxAbsWin = 0;
   let maxAbsLoss = 0;
   for (const d of days ?? []) {
-    map.set(d.date, d);
-    if (d.pnl > maxAbsWin) maxAbsWin = d.pnl;
-    if (d.pnl < 0 && Math.abs(d.pnl) > maxAbsLoss) maxAbsLoss = Math.abs(d.pnl);
+    const pnl = Number.isFinite(d.pnl) ? d.pnl : 0;
+    const trades = Number.isFinite(d.trades) ? Math.max(0, Math.floor(d.trades)) : 0;
+    map.set(d.date, { date: d.date, pnl, trades });
+    if (pnl > maxAbsWin) maxAbsWin = pnl;
+    if (pnl < 0 && Math.abs(pnl) > maxAbsLoss) maxAbsLoss = Math.abs(pnl);
   }
 
-  const dark = isDarkMode(container);
-
-  const cellColor = (entry?: YearlyHeatmapDay): string => {
-    if (!entry || entry.trades === 0) return 'var(--heatmap-0, #eef0f5)';
-    if (entry.pnl === 0) return dark ? '#2a3244' : '#d1d5db';
+  const cellStyle = (entry?: YearlyHeatmapDay): { fill: string; fillOpacity?: string } => {
+    if (!entry || entry.trades === 0) return { fill: 'var(--heatmap-0, #eef0f5)' };
+    if (entry.pnl === 0) return { fill: 'var(--border-strong, #d1d5db)' };
     if (entry.pnl > 0) {
       const r = maxAbsWin > 0 ? entry.pnl / maxAbsWin : 0;
-      if (r < 0.25) return dark ? 'rgba(16,185,129,0.28)' : '#bbf7d0';
-      if (r < 0.5) return dark ? 'rgba(16,185,129,0.50)' : '#6ee7b7';
-      if (r < 0.78) return dark ? 'rgba(16,185,129,0.75)' : '#10b981';
-      return dark ? '#22c55e' : '#047857';
+      if (r < 0.25) return { fill: 'var(--heatmap-1, #d7f3e6)' };
+      if (r < 0.5) return { fill: 'var(--heatmap-2, #8ee0bc)' };
+      if (r < 0.78) return { fill: 'var(--heatmap-3, #34c287)' };
+      return { fill: 'var(--heatmap-4, #059669)' };
     }
     const r = maxAbsLoss > 0 ? Math.abs(entry.pnl) / maxAbsLoss : 0;
-    if (r < 0.25) return dark ? 'rgba(239,68,68,0.28)' : '#fecaca';
-    if (r < 0.5) return dark ? 'rgba(239,68,68,0.50)' : '#f87171';
-    if (r < 0.78) return dark ? 'rgba(239,68,68,0.75)' : '#ef4444';
-    return dark ? '#f05252' : '#b91c1c';
+    if (r < 0.25) return { fill: 'var(--loss, #ef4444)', fillOpacity: '0.28' };
+    if (r < 0.5) return { fill: 'var(--loss, #ef4444)', fillOpacity: '0.50' };
+    if (r < 0.78) return { fill: 'var(--loss, #ef4444)', fillOpacity: '0.75' };
+    return { fill: 'var(--loss-strong, #dc2626)' };
   };
 
   // Start at Sunday on or before Jan 1
@@ -3033,13 +3219,15 @@ export function renderYearlyHeatmap(
 
       const iso = formatIsoDateUtc(cur);
       const entry = map.get(iso);
+      const style = cellStyle(entry);
       const rect = svgEl('rect', {
         x: (labelW + w * pitch).toFixed(1),
         y: (headerH + r * pitch).toFixed(1),
         width: String(cellSize),
         height: String(cellSize),
         rx: '2.5',
-        fill: cellColor(entry),
+        fill: style.fill,
+        'fill-opacity': style.fillOpacity,
         stroke: 'transparent',
         'stroke-width': '1.5',
         style: `cursor:${opts.onDayClick ? 'pointer' : 'default'};transition:stroke 90ms ease;`,
@@ -3100,12 +3288,12 @@ export function renderYearlyHeatmap(
       fontSize: '10px',
       color: 'var(--text-muted, #6b7280)',
     });
-    const swatches = [
-      dark ? '#f05252' : '#b91c1c',
-      dark ? 'rgba(239,68,68,0.50)' : '#f87171',
-      'var(--heatmap-0, #eef0f5)',
-      dark ? 'rgba(16,185,129,0.50)' : '#6ee7b7',
-      dark ? '#22c55e' : '#047857',
+    const swatches: { bg: string; opacity?: string }[] = [
+      { bg: 'var(--loss-strong, #dc2626)' },
+      { bg: 'var(--loss, #ef4444)', opacity: '0.50' },
+      { bg: 'var(--heatmap-0, #eef0f5)' },
+      { bg: 'var(--heatmap-2, #8ee0bc)' },
+      { bg: 'var(--heatmap-4, #059669)' },
     ];
     leg.innerHTML =
       `<span>${year} Daily P&amp;L</span>` +
@@ -3113,8 +3301,8 @@ export function renderYearlyHeatmap(
       `<span style="margin-right:2px;">Loss</span>` +
       swatches
         .map(
-          (bg) =>
-            `<span style="width:10px;height:10px;border-radius:2px;display:inline-block;background:${bg};"></span>`,
+          (s) =>
+            `<span style="width:10px;height:10px;border-radius:2px;display:inline-block;background:${s.bg};${s.opacity ? `opacity:${s.opacity};` : ''}"></span>`,
         )
         .join('') +
       `<span style="margin-left:2px;">Profit</span></span>`;
@@ -3152,27 +3340,30 @@ export function renderZellaScale(
   const showDetails = opts.showDetails ?? !compact;
   const trackH = opts.trackHeight ?? (compact ? 6 : 10);
 
-  const safeMae = Math.min(0, Number.isFinite(mae) ? mae : 0, netPnl < 0 ? netPnl : 0);
+  const safeNet = Number.isFinite(netPnl) ? netPnl : 0;
+  const safeBest =
+    bestExitPnl !== undefined && Number.isFinite(bestExitPnl) ? bestExitPnl : undefined;
+  const safeMae = Math.min(0, Number.isFinite(mae) ? mae : 0, safeNet < 0 ? safeNet : 0);
   const safeMfe = Math.max(
     0,
     Number.isFinite(mfe) ? mfe : 0,
-    netPnl > 0 ? netPnl : 0,
-    bestExitPnl !== undefined && bestExitPnl > 0 ? bestExitPnl : 0,
+    safeNet > 0 ? safeNet : 0,
+    safeBest !== undefined && safeBest > 0 ? safeBest : 0,
   );
   const span = Math.max(1e-6, safeMfe - safeMae);
   const toPct = (v: number) => clamp(((v - safeMae) / span) * 100, 0, 100);
 
   const entryPct = toPct(0);
-  const exitPct = toPct(netPnl);
-  const bestPct = bestExitPnl !== undefined ? toPct(bestExitPnl) : null;
+  const exitPct = toPct(safeNet);
+  const bestPct = safeBest !== undefined ? toPct(safeBest) : null;
   const exitColor =
-    netPnl > 0
+    safeNet > 0
       ? 'var(--profit-strong, #059669)'
-      : netPnl < 0
+      : safeNet < 0
         ? 'var(--loss-strong, #dc2626)'
         : 'var(--brand, #5b4af6)';
   const efficiency =
-    safeMfe > 0 ? clamp((netPnl / safeMfe) * 100, -100, 100) : null;
+    safeMfe > 0 ? clamp((safeNet / safeMfe) * 100, -100, 100) : null;
 
   container.innerHTML = '';
   const wrap = document.createElement('div');
@@ -3192,10 +3383,10 @@ export function renderZellaScale(
       fontSize: '11px',
     });
     const effText =
-      efficiency !== null && netPnl >= 0
+      efficiency !== null && safeNet >= 0
         ? `Captured ${efficiency.toFixed(0)}% of MFE`
-        : bestExitPnl !== undefined && bestExitPnl > netPnl
-          ? `Left ${formatter(bestExitPnl - netPnl)} on table`
+        : safeBest !== undefined && safeBest > safeNet
+          ? `Left ${formatter(safeBest - safeNet)} on table`
           : 'Excursion Range';
     hdr.innerHTML =
       `<span style="font-weight:700;color:var(--text-primary,#111827);">Zella Scale</span>` +
@@ -3265,7 +3456,7 @@ export function renderZellaScale(
       width: `${fillWidth.toFixed(2)}%`,
       top: '0',
       bottom: '0',
-      background: netPnl >= 0 ? 'var(--profit, #10b981)' : 'var(--loss, #ef4444)',
+      background: safeNet >= 0 ? 'var(--profit, #10b981)' : 'var(--loss, #ef4444)',
       borderRadius: '999px',
       opacity: '0.88',
     });
@@ -3288,7 +3479,8 @@ export function renderZellaScale(
   track.appendChild(entryTick);
 
   // Best exit diamond marker
-  if (bestPct !== null && !compact) {
+  let bestDotCleanup: (() => void) | null = null;
+  if (bestPct !== null && safeBest !== undefined && !compact) {
     const bestDot = document.createElement('div');
     Object.assign(bestDot.style, {
       position: 'absolute',
@@ -3303,14 +3495,26 @@ export function renderZellaScale(
       cursor: 'pointer',
       zIndex: '2',
     });
-    bestDot.addEventListener('mouseenter', (ev) =>
+    const onBestMove = (ev: MouseEvent) => {
+      ev.stopPropagation();
       showTooltip(
         ev.clientX,
         ev.clientY,
-        buildTooltipHtml('Best Exit', { text: formatter(bestExitPnl!), color: 'var(--brand, #5b4af6)' }),
-      ),
-    );
-    bestDot.addEventListener('mouseleave', hideChartTooltip);
+        buildTooltipHtml('Best Exit', { text: formatter(safeBest), color: 'var(--brand, #5b4af6)' }),
+      );
+    };
+    const onBestLeave = (ev: MouseEvent) => {
+      ev.stopPropagation();
+      hideChartTooltip();
+    };
+    bestDot.addEventListener('mouseenter', onBestMove);
+    bestDot.addEventListener('mousemove', onBestMove);
+    bestDot.addEventListener('mouseleave', onBestLeave);
+    bestDotCleanup = () => {
+      bestDot.removeEventListener('mouseenter', onBestMove);
+      bestDot.removeEventListener('mousemove', onBestMove);
+      bestDot.removeEventListener('mouseleave', onBestLeave);
+    };
     track.appendChild(bestDot);
   }
 
@@ -3338,13 +3542,13 @@ export function renderZellaScale(
       `MAE (Worst): ${formatter(safeMae)}`,
       `MFE (Best): ${formatter(safeMfe)}`,
     ];
-    if (bestExitPnl !== undefined) {
-      lines.push(`Best Exit: ${formatter(bestExitPnl)}`);
+    if (safeBest !== undefined) {
+      lines.push(`Best Exit: ${formatter(safeBest)}`);
     }
     showTooltip(
       ev.clientX,
       ev.clientY,
-      buildTooltipHtml('Realized vs Excursion', { text: formatter(netPnl), color: exitColor }, lines),
+      buildTooltipHtml('Realized vs Excursion', { text: formatter(safeNet), color: exitColor }, lines),
     );
   };
   trackWrap.addEventListener('mouseenter', onTrackMove);
@@ -3365,13 +3569,14 @@ export function renderZellaScale(
     });
     labels.innerHTML =
       `<span style="color:var(--loss-strong,#dc2626);">MAE ${escapeHtml(formatter(safeMae))}</span>` +
-      `<span style="color:${exitColor};">Exit ${escapeHtml(formatter(netPnl))}</span>` +
+      `<span style="color:${exitColor};">Exit ${escapeHtml(formatter(safeNet))}</span>` +
       `<span style="color:var(--profit-strong,#059669);">MFE ${escapeHtml(formatter(safeMfe))}</span>`;
     wrap.appendChild(labels);
   }
 
   container.appendChild(wrap);
   const cleanup = () => {
+    bestDotCleanup?.();
     trackWrap.removeEventListener('mouseenter', onTrackMove);
     trackWrap.removeEventListener('mousemove', onTrackMove);
     trackWrap.removeEventListener('mouseleave', hideChartTooltip);
@@ -3436,8 +3641,8 @@ export function renderDualBarComparison(
   const cleanups: (() => void)[] = [];
 
   rows.forEach((r) => {
-    const lAbs = Math.max(0, Math.abs(r.lossVal));
-    const wAbs = Math.max(0, Math.abs(r.winVal));
+    const lAbs = Number.isFinite(r.lossVal) ? Math.max(0, Math.abs(r.lossVal)) : 0;
+    const wAbs = Number.isFinite(r.winVal) ? Math.max(0, Math.abs(r.winVal)) : 0;
     const rowMax = Math.max(1e-6, lAbs, wAbs);
     const lPct = lAbs > 0 ? clamp((lAbs / rowMax) * 100, 3, 100) : 0;
     const wPct = wAbs > 0 ? clamp((wAbs / rowMax) * 100, 3, 100) : 0;

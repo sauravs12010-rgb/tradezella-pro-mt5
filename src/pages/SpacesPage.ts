@@ -46,6 +46,7 @@ interface CommunityChallenge {
 const REACTIONS_KEY = 'tz_space_reactions_v1';
 const CHALLENGES_KEY = 'tz_joined_challenges_v1';
 const MENTOR_REPLIES_KEY = 'tz_mentor_replies_v1';
+const PRIVATE_ROOMS_KEY = 'tz_joined_rooms_v1';
 
 const CHALLENGES: CommunityChallenge[] = [
   {
@@ -99,7 +100,7 @@ const CHALLENGES: CommunityChallenge[] = [
     goalLabel: 'Avg realized R >= +0.35R',
     computeProgress: (trades) => {
       const m = computeDashboardMetrics(trades.filter((t) => t.status !== 'Open'));
-      const pct = Math.max(0, Math.min(100, Math.round((m.avgRealizedR / 0.5) * 100)));
+      const pct = Math.max(0, Math.min(100, Math.round((m.avgRealizedR / 0.35) * 100)));
       return { pct, text: `Avg ${formatR(m.avgRealizedR)} across ${m.totalTrades} trades` };
     },
   },
@@ -138,6 +139,23 @@ function saveJoinedChallenges(set: Set<string>): void {
   }
 }
 
+function loadJoinedRooms(): Set<string> {
+  try {
+    const arr = JSON.parse(localStorage.getItem(PRIVATE_ROOMS_KEY) || '[]');
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveJoinedRooms(set: Set<string>): void {
+  try {
+    localStorage.setItem(PRIVATE_ROOMS_KEY, JSON.stringify([...set]));
+  } catch {
+    // Ignore storage failures
+  }
+}
+
 interface ThreadReply {
   id: string;
   author: string;
@@ -161,23 +179,38 @@ function saveMentorReplies(map: Record<string, ThreadReply[]>): void {
   }
 }
 
-function getPostReactions(postId: string, baseLikes: number, map: ExtraReactions) {
+function getPostReactions(postId: string, map: ExtraReactions) {
   if (!map[postId]) {
-    const seed = postId.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
     map[postId] = {
-      fire: Math.max(2, (seed % 11) + Math.floor(baseLikes / 3)),
+      fire: 0,
       fireByMe: false,
-      rocket: Math.max(1, (seed % 7) + Math.floor(baseLikes / 4)),
+      rocket: 0,
       rocketByMe: false,
     };
   }
   return map[postId];
 }
 
+function isCurrentUserAuthor(
+  authorName: string,
+  userProfile: { name: string; handle: string },
+  authorHandle?: string,
+): boolean {
+  const normName = userProfile.name.trim().toLowerCase();
+  const normHandle = userProfile.handle.replace(/^@/, '').trim().toLowerCase();
+  if (authorHandle) {
+    const targetHandle = authorHandle.replace(/^@/, '').trim().toLowerCase();
+    if (normHandle && targetHandle === normHandle) return true;
+  }
+  return Boolean(normName && authorName.trim().toLowerCase() === normName);
+}
+
 let activeRoomId = '';
 let activeSpaceTab: 'feed' | 'challenges' | 'leaderboard' = 'feed';
 let expandedComments = new Set<string>();
 let leaderboardSort: 'netPnl' | 'winRate' | 'avgR' | 'zella' = 'netPnl';
+let activeTagFilter = '';
+let feedSearchQuery = '';
 
 function roleBadgeClass(role: SpacePost['authorRole']): string {
   switch (role) {
@@ -192,15 +225,17 @@ function roleBadgeClass(role: SpacePost['authorRole']): string {
 }
 
 function computeTraderZellaScore(entry: LeaderboardEntry, userScore: number): number {
-  if (entry.isCurrentUser) return userScore;
-  const wr = Math.min(100, (entry.winRate / 60) * 100);
-  const pf = Math.min(100, entry.profitFactor * 36);
-  return Math.round(entry.consistencyScore * 0.4 + wr * 0.3 + pf * 0.3);
+  if (entry.isCurrentUser) return Math.max(0, Math.min(100, Math.round(userScore)));
+  const wr = Math.max(0, Math.min(100, (entry.winRate / 60) * 100));
+  const pf = Math.max(0, Math.min(100, entry.profitFactor * 36));
+  const score = Math.round(entry.consistencyScore * 0.4 + wr * 0.3 + pf * 0.3);
+  return Math.max(0, Math.min(100, score));
 }
 
 export function renderSpacesPage(container: HTMLElement): () => void {
   const reactionsMap = loadReactions();
   const joinedChallenges = loadJoinedChallenges();
+  const joinedPrivateRooms = loadJoinedRooms();
 
   const openShareTradeModal = () => {
     const state = getState();
@@ -321,6 +356,11 @@ export function renderSpacesPage(container: HTMLElement): () => void {
                 toast('Please add both a headline and commentary.', 'warning');
                 return;
               }
+              const targetRoom = state.spaceRooms.find((r) => r.id === roomSel.value);
+              if (targetRoom?.isPrivate && !joinedPrivateRooms.has(targetRoom.id)) {
+                toast(`Join "${targetRoom.name}" first before posting in this private room.`, 'warning');
+                return;
+              }
               const trade = closedTrades.find((x) => x.id === tradeSel.value);
               const prof = state.userProfile;
               const newPost: SpacePost = {
@@ -350,11 +390,19 @@ export function renderSpacesPage(container: HTMLElement): () => void {
                 likedByMe: true,
                 comments: [],
               };
+              reactionsMap[newPost.id] = {
+                fire: 0,
+                fireByMe: false,
+                rocket: 0,
+                rocketByMe: false,
+              };
+              saveReactions(reactionsMap);
               activeRoomId = newPost.roomId;
               activeSpaceTab = 'feed';
               updateState((s) => {
                 s.spacePosts.unshift(newPost);
               });
+              renderContent();
               toast('Shared post to Space room!', 'success');
               modal.close();
             },
@@ -370,8 +418,9 @@ export function renderSpacesPage(container: HTMLElement): () => void {
     const state = getState();
     const cur = state.settings.currency;
     const privacy = state.settings.privacyMode || state.settings.defaultViewMode === 'privacy';
-    const rx = getPostReactions(post.id, post.likes, reactionsMap);
+    const rx = getPostReactions(post.id, reactionsMap);
     const isExpanded = expandedComments.has(post.id);
+    const canDeletePost = isCurrentUserAuthor(post.authorName, state.userProfile, post.authorHandle);
 
     const commentIn = h('input', {
       type: 'text',
@@ -382,6 +431,7 @@ export function renderSpacesPage(container: HTMLElement): () => void {
     const addComment = () => {
       const txt = commentIn.value.trim();
       if (!txt) return;
+      commentIn.value = '';
       const prof = getState().userProfile;
       const comment: SpacePostComment = {
         id: `cmt-${Date.now()}`,
@@ -397,6 +447,7 @@ export function renderSpacesPage(container: HTMLElement): () => void {
         const target = s.spacePosts.find((p) => p.id === post.id);
         if (target) target.comments.push(comment);
       });
+      renderContent();
       toast('Comment posted.', 'success');
     };
 
@@ -432,6 +483,29 @@ export function renderSpacesPage(container: HTMLElement): () => void {
             h('span', { className: 'text-2xs text-subtle num' }, formatDateTime(post.timestamp)),
           ),
         ),
+        canDeletePost
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'tz-btn tz-btn-ghost tz-btn-icon tz-btn-sm text-loss',
+                title: 'Delete post',
+                onClick: () => {
+                  updateState((s) => {
+                    s.spacePosts = s.spacePosts.filter((p) => p.id !== post.id);
+                  });
+                  if (reactionsMap[post.id]) {
+                    delete reactionsMap[post.id];
+                    saveReactions(reactionsMap);
+                  }
+                  expandedComments.delete(post.id);
+                  renderContent();
+                  toast('Post deleted.', 'info');
+                },
+              },
+              icon('trash-2', 13),
+            )
+          : null,
       ),
 
       // Body
@@ -481,12 +555,28 @@ export function renderSpacesPage(container: HTMLElement): () => void {
           )
         : null,
 
-      // Tags
+      // Clickable Filter Tags
       post.tags.length > 0
         ? h(
             'div',
             { className: 'flex items-center gap-1 flex-wrap' },
-            ...post.tags.map((tag) => h('span', { className: 'tz-badge tz-badge-neutral' }, `#${tag}`)),
+            ...post.tags.map((tag) => {
+              const isTagActive = activeTagFilter.toLowerCase() === tag.toLowerCase();
+              return h(
+                'button',
+                {
+                  type: 'button',
+                  className: clsx('tz-chip', isTagActive && 'tz-chip-active'),
+                  style: { height: '22px', fontSize: '11px', padding: '0 8px' },
+                  title: isTagActive ? `Clear #${tag} filter` : `Filter feed by #${tag}`,
+                  onClick: () => {
+                    activeTagFilter = isTagActive ? '' : tag;
+                    renderContent();
+                  },
+                },
+                `#${tag}`,
+              );
+            }),
           )
         : null,
 
@@ -563,8 +653,9 @@ export function renderSpacesPage(container: HTMLElement): () => void {
         ? h(
             'div',
             { className: 'flex-col gap-2', style: { paddingTop: '8px', borderTop: '1px solid var(--border-subtle)' } },
-            ...post.comments.map((c) =>
-              h(
+            ...post.comments.map((c) => {
+              const canDeleteComment = isCurrentUserAuthor(c.authorName, state.userProfile);
+              return h(
                 'div',
                 {
                   className: 'flex items-start gap-2',
@@ -587,8 +678,27 @@ export function renderSpacesPage(container: HTMLElement): () => void {
                   ),
                   h('p', { className: 'text-xs text-secondary', style: { marginTop: '2px' } }, c.content),
                 ),
-              ),
-            ),
+                canDeleteComment
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'tz-btn tz-btn-ghost tz-btn-icon tz-btn-sm text-loss',
+                        title: 'Delete comment',
+                        onClick: () => {
+                          updateState((s) => {
+                            const target = s.spacePosts.find((p) => p.id === post.id);
+                            if (target) target.comments = target.comments.filter((x) => x.id !== c.id);
+                          });
+                          renderContent();
+                          toast('Comment deleted.', 'info');
+                        },
+                      },
+                      icon('trash-2', 12),
+                    )
+                  : null,
+              );
+            }),
             h(
               'form',
               {
@@ -617,11 +727,42 @@ export function renderSpacesPage(container: HTMLElement): () => void {
       activeRoomId = rooms[0]?.id ?? '';
     }
     const activeRoom = rooms.find((r) => r.id === activeRoomId);
-    const roomPosts = state.spacePosts
+    const isRoomLocked = Boolean(activeRoom?.isPrivate && !joinedPrivateRooms.has(activeRoom.id));
+    const roomPostsAll = state.spacePosts
       .filter((p) => p.roomId === activeRoomId)
       .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.timestamp.localeCompare(a.timestamp));
 
+    const filterPosts = (posts: SpacePost[]) => {
+      const q = feedSearchQuery.trim().toLowerCase();
+      const tagQ = activeTagFilter.trim().toLowerCase();
+      return posts.filter((p) => {
+        if (tagQ && !p.tags.some((t) => t.toLowerCase() === tagQ)) return false;
+        if (!q) return true;
+        return (
+          p.title.toLowerCase().includes(q) ||
+          p.content.toLowerCase().includes(q) ||
+          p.authorName.toLowerCase().includes(q) ||
+          p.authorHandle.toLowerCase().includes(q) ||
+          p.tags.some((t) => t.toLowerCase().includes(q)) ||
+          Boolean(p.tradeSnapshot?.symbol.toLowerCase().includes(q)) ||
+          Boolean(p.tradeSnapshot?.setup.toLowerCase().includes(q))
+        );
+      });
+    };
+
     const userMetrics = computeDashboardMetrics(getFilteredTrades(false), 100000);
+
+    const togglePrivateRoom = (roomId: string, roomName: string) => {
+      if (joinedPrivateRooms.has(roomId)) {
+        joinedPrivateRooms.delete(roomId);
+        toast(`Left private room "${roomName}".`, 'info');
+      } else {
+        joinedPrivateRooms.add(roomId);
+        toast(`Joined "${roomName}"! You can now view and post.`, 'success');
+      }
+      saveJoinedRooms(joinedPrivateRooms);
+      renderContent();
+    };
 
     const page = h(
       'div',
@@ -658,8 +799,11 @@ export function renderSpacesPage(container: HTMLElement): () => void {
       h(
         'div',
         { className: 'grid gap-3', style: { gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))' } },
-        ...rooms.map((rm) =>
-          h(
+        ...rooms.map((rm) => {
+          const isJoinedRm = rm.isPrivate && joinedPrivateRooms.has(rm.id);
+          const memberCount = rm.memberCount + (isJoinedRm ? 1 : 0);
+          const onlineCount = rm.onlineCount + (isJoinedRm ? 1 : 0);
+          return h(
             'button',
             {
               type: 'button',
@@ -684,7 +828,11 @@ export function renderSpacesPage(container: HTMLElement): () => void {
                 h('span', { style: { fontSize: '18px' } }, rm.emoji),
                 h('strong', { className: 'text-sm text-primary' }, rm.name),
               ),
-              rm.isPrivate ? h('span', { className: 'tz-badge tz-badge-neutral' }, icon('lock', 10), 'Private') : null,
+              rm.isPrivate
+                ? isJoinedRm
+                  ? h('span', { className: 'tz-badge tz-badge-win' }, 'Joined')
+                  : h('span', { className: 'tz-badge tz-badge-neutral' }, icon('lock', 10), 'Private')
+                : null,
             ),
             h('p', { className: 'text-xs text-muted' }, rm.description),
             h(
@@ -694,12 +842,12 @@ export function renderSpacesPage(container: HTMLElement): () => void {
                 'span',
                 { className: 'inline-flex items-center gap-1' },
                 h('span', { style: { width: '7px', height: '7px', borderRadius: '999px', background: 'var(--profit)' } }),
-                `${rm.onlineCount} online`,
+                `${onlineCount} online`,
               ),
-              h('span', { className: 'num' }, `${rm.memberCount.toLocaleString()} members`),
+              h('span', { className: 'num' }, `${memberCount.toLocaleString()} members`),
             ),
-          ),
-        ),
+          );
+        }),
       ),
 
       // Room Sub-tabs
@@ -708,7 +856,7 @@ export function renderSpacesPage(container: HTMLElement): () => void {
         { className: 'tz-tabs' },
         (
           [
-            { id: 'feed', label: `Feed (${roomPosts.length})`, ic: 'message-square' },
+            { id: 'feed', label: `Feed (${isRoomLocked ? 'Locked' : roomPostsAll.length})`, ic: 'message-square' },
             { id: 'challenges', label: `Group Challenges (${CHALLENGES.length})`, ic: 'trophy' },
             { id: 'leaderboard', label: 'Leaderboard', ic: 'award' },
           ] as const
@@ -741,16 +889,66 @@ export function renderSpacesPage(container: HTMLElement): () => void {
               { className: 'tz-card tz-card-padded flex-col gap-3' },
               h('div', { className: 'flex items-center gap-2' }, h('span', { style: { fontSize: '20px' } }, activeRoom.emoji), h('h3', { className: 'text-sm font-bold' }, activeRoom.name)),
               h('p', { className: 'text-xs text-secondary' }, activeRoom.description),
-              h('div', { className: 'flex items-center gap-1 flex-wrap' }, ...activeRoom.tags.map((t) => h('span', { className: 'tz-badge tz-badge-brand' }, t))),
               h(
-                'button',
-                { type: 'button', className: 'tz-btn tz-btn-primary tz-btn-sm w-full', onClick: openShareTradeModal },
-                icon('plus', 13),
-                'Post a Trade Review',
+                'div',
+                { className: 'flex items-center gap-1 flex-wrap' },
+                ...activeRoom.tags.map((t) => {
+                  const isTagActive = activeTagFilter.toLowerCase() === t.toLowerCase();
+                  return h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: clsx('tz-chip', isTagActive && 'tz-chip-active'),
+                      style: { height: '22px', fontSize: '11px', padding: '0 8px' },
+                      onClick: () => {
+                        activeTagFilter = isTagActive ? '' : t;
+                        renderContent();
+                      },
+                    },
+                    `#${t}`,
+                  );
+                }),
               ),
+              activeRoom.isPrivate
+                ? isRoomLocked
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'tz-btn tz-btn-primary tz-btn-sm w-full',
+                        onClick: () => togglePrivateRoom(activeRoom.id, activeRoom.name),
+                      },
+                      icon('lock', 13),
+                      'Join Private Room',
+                    )
+                  : h(
+                      'div',
+                      { className: 'flex-col gap-2' },
+                      h(
+                        'button',
+                        { type: 'button', className: 'tz-btn tz-btn-primary tz-btn-sm w-full', onClick: openShareTradeModal },
+                        icon('plus', 13),
+                        'Post a Trade Review',
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'tz-btn tz-btn-ghost tz-btn-sm w-full',
+                          onClick: () => togglePrivateRoom(activeRoom.id, activeRoom.name),
+                        },
+                        'Leave Room',
+                      ),
+                    )
+                : h(
+                    'button',
+                    { type: 'button', className: 'tz-btn tz-btn-primary tz-btn-sm w-full', onClick: openShareTradeModal },
+                    icon('plus', 13),
+                    'Post a Trade Review',
+                  ),
             )
           : null,
-        // Quick Mini-Leaderboard
+        // Quick Mini-Leaderboard (sorted descending by netPnl)
         h(
           'div',
           { className: 'tz-card tz-card-padded flex-col gap-2' },
@@ -771,41 +969,139 @@ export function renderSpacesPage(container: HTMLElement): () => void {
               'View All',
             ),
           ),
-          ...state.leaderboard.slice(0, 4).map((lb, idx) =>
-            h(
-              'div',
-              { className: 'tz-leaderboard-row' },
+          ...state.leaderboard
+            .slice()
+            .sort((a, b) => b.netPnl - a.netPnl)
+            .slice(0, 4)
+            .map((lb, idx) =>
               h(
                 'div',
-                { className: 'flex items-center gap-2 min-w-0' },
-                h('span', { className: 'text-xs font-bold text-muted num', style: { width: '16px' } }, `#${idx + 1}`),
-                h('div', { className: 'tz-avatar tz-avatar-sm', style: { background: lb.color, color: '#fff' } }, lb.initials),
-                h('span', { className: 'text-xs font-semibold truncate' }, lb.traderName),
+                { className: 'tz-leaderboard-row' },
+                h(
+                  'div',
+                  { className: 'flex items-center gap-2 min-w-0' },
+                  h('span', { className: 'text-xs font-bold text-muted num', style: { width: '16px' } }, `#${idx + 1}`),
+                  h('div', { className: 'tz-avatar tz-avatar-sm', style: { background: lb.color, color: '#fff' } }, lb.initials),
+                  h('span', { className: 'text-xs font-semibold truncate' }, lb.traderName),
+                ),
+                h('span', { className: clsx('text-xs font-bold num', lb.netPnl >= 0 ? 'text-profit' : 'text-loss') }, formatCurrency(lb.netPnl, cur, { compact: true, signed: true, privacy })),
               ),
-              h('span', { className: clsx('text-xs font-bold num', lb.netPnl >= 0 ? 'text-profit' : 'text-loss') }, formatCurrency(lb.netPnl, cur, { compact: true, signed: true, privacy })),
             ),
-          ),
         ),
       );
 
-      const feedCol = h(
-        'div',
-        { className: 'flex-col gap-3' },
-        roomPosts.length === 0
-          ? h(
+      let feedCol: HTMLElement;
+      if (isRoomLocked && activeRoom) {
+        feedCol = h(
+          'div',
+          { className: 'flex-col gap-3' },
+          h(
+            'div',
+            { className: 'tz-card' },
+            h(
               'div',
-              { className: 'tz-card' },
+              { className: 'tz-empty' },
+              h('div', { className: 'tz-empty-icon' }, icon('lock', 22)),
+              h('div', { className: 'tz-empty-title' }, `${activeRoom.name} is a Private Room`),
+              h('div', { className: 'tz-empty-desc' }, 'Join this community circle to read discussions, share verified trades, and comment on setups.'),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'tz-btn tz-btn-primary tz-btn-sm',
+                  onClick: () => togglePrivateRoom(activeRoom.id, activeRoom.name),
+                },
+                icon('lock', 13),
+                'Join Room to Unlock',
+              ),
+            ),
+          ),
+        );
+      } else {
+        const postsContainer = h('div', { className: 'flex-col gap-3' });
+        const renderPostsList = () => {
+          postsContainer.innerHTML = '';
+          const visible = filterPosts(roomPostsAll);
+          if (visible.length === 0) {
+            postsContainer.appendChild(
               h(
                 'div',
-                { className: 'tz-empty' },
-                h('div', { className: 'tz-empty-icon' }, icon('message-square', 22)),
-                h('div', { className: 'tz-empty-title' }, 'Start the conversation'),
-                h('div', { className: 'tz-empty-desc' }, 'Be the first to share a setup or trade review in this room.'),
-                h('button', { type: 'button', className: 'tz-btn tz-btn-primary tz-btn-sm', onClick: openShareTradeModal }, 'Share Trade'),
+                { className: 'tz-card' },
+                h(
+                  'div',
+                  { className: 'tz-empty' },
+                  h('div', { className: 'tz-empty-icon' }, icon('message-square', 22)),
+                  h('div', { className: 'tz-empty-title' }, roomPostsAll.length === 0 ? 'Start the conversation' : 'No matching posts'),
+                  h(
+                    'div',
+                    { className: 'tz-empty-desc' },
+                    roomPostsAll.length === 0
+                      ? 'Be the first to share a setup or trade review in this room.'
+                      : 'Try clearing your search query or active #tag filter.',
+                  ),
+                  roomPostsAll.length === 0
+                    ? h('button', { type: 'button', className: 'tz-btn tz-btn-primary tz-btn-sm', onClick: openShareTradeModal }, 'Share Trade')
+                    : h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'tz-btn tz-btn-secondary tz-btn-sm',
+                          onClick: () => {
+                            activeTagFilter = '';
+                            feedSearchQuery = '';
+                            renderContent();
+                          },
+                        },
+                        'Clear Filters',
+                      ),
+                ),
               ),
-            )
-          : roomPosts.map(renderPostCard),
-      );
+            );
+          } else {
+            for (const p of visible) {
+              postsContainer.appendChild(renderPostCard(p));
+            }
+          }
+        };
+        renderPostsList();
+
+        const searchIn = h('input', {
+          type: 'search',
+          className: 'tz-input tz-input-sm flex-1',
+          placeholder: 'Search posts, setups, authors, or #tags…',
+          value: feedSearchQuery,
+          onInput: (e: Event) => {
+            feedSearchQuery = (e.target as HTMLInputElement).value;
+            renderPostsList();
+          },
+        }) as HTMLInputElement;
+
+        feedCol = h(
+          'div',
+          { className: 'flex-col gap-3' },
+          h(
+            'div',
+            { className: 'flex items-center gap-2 flex-wrap' },
+            searchIn,
+            activeTagFilter
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'tz-chip tz-chip-active',
+                    title: 'Clear tag filter',
+                    onClick: () => {
+                      activeTagFilter = '';
+                      renderContent();
+                    },
+                  },
+                  `#${activeTagFilter} ×`,
+                )
+              : null,
+          ),
+          postsContainer,
+        );
+      }
 
       page.appendChild(h('div', { className: 'two-pane-layout' }, feedCol, sideCol));
     } else if (activeSpaceTab === 'challenges') {
@@ -816,6 +1112,7 @@ export function renderSpacesPage(container: HTMLElement): () => void {
           { className: 'grid gap-4', style: { gridTemplateColumns: 'repeat(auto-fill, minmax(330px, 1fr))' } },
           ...CHALLENGES.map((ch) => {
             const isJoined = joinedChallenges.has(ch.id);
+            const displayedParticipants = ch.participants + (isJoined ? 1 : 0);
             const prog = ch.computeProgress(userTrades);
             return h(
               'div',
@@ -824,7 +1121,7 @@ export function renderSpacesPage(container: HTMLElement): () => void {
                 'div',
                 { className: 'flex items-center justify-between gap-2' },
                 h('span', { className: 'tz-badge tz-badge-brand' }, ch.badge),
-                h('span', { className: 'text-2xs text-muted num' }, `${ch.daysLeft}d left · ${ch.participants} joined`),
+                h('span', { className: 'text-2xs text-muted num' }, `${ch.daysLeft}d left · ${displayedParticipants} joined`),
               ),
               h('h3', { className: 'text-md font-bold text-primary' }, ch.title),
               h('p', { className: 'text-xs text-secondary' }, ch.description),
@@ -1002,7 +1299,13 @@ let mentorStatusFilter: 'All' | MentorFeedback['status'] = 'All';
 let inviteHideDollars = true;
 let inviteIncludeJournal = true;
 let inviteIncludePlaybooks = true;
-let inviteCode = `MNT-${Math.floor(100000 + Math.random() * 899999)}`;
+function generateInviteCode(): string {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return `MNT-${100000 + (arr[0] % 900000)}`;
+}
+
+let inviteCode = generateInviteCode();
 
 function mentorStatusClass(status: MentorFeedback['status']): string {
   if (status === 'Reviewed') return 'tz-badge tz-badge-win tz-badge-dot';
@@ -1117,7 +1420,7 @@ export function renderMentorPage(container: HTMLElement): () => void {
     const avgRating = rated.length > 0 ? rated.reduce((s, m) => s + (m.rating ?? 0), 0) / rated.length : 0;
 
     const filtered = mentorStatusFilter === 'All' ? items : items.filter((m) => m.status === mentorStatusFilter);
-    const reviewUrl = `https://app.tradezella.com/review/${inviteCode}?p=${inviteHideDollars ? 1 : 0}&j=${inviteIncludeJournal ? 1 : 0}`;
+    const reviewUrl = `https://app.tradezella.com/review/${inviteCode}?p=${inviteHideDollars ? 1 : 0}&j=${inviteIncludeJournal ? 1 : 0}&pb=${inviteIncludePlaybooks ? 1 : 0}`;
 
     const page = h(
       'div',
@@ -1179,7 +1482,7 @@ export function renderMentorPage(container: HTMLElement): () => void {
               type: 'button',
               className: 'tz-btn tz-btn-ghost tz-btn-sm',
               onClick: () => {
-                inviteCode = `MNT-${Math.floor(100000 + Math.random() * 899999)}`;
+                inviteCode = generateInviteCode();
                 toast('Generated fresh mentor invite link.', 'info');
                 renderContent();
               },
@@ -1310,6 +1613,7 @@ export function renderMentorPage(container: HTMLElement): () => void {
               const postReply = () => {
                 const txt = replyIn.value.trim();
                 if (!txt) return;
+                replyIn.value = '';
                 if (!repliesMap[mf.id]) repliesMap[mf.id] = [];
                 repliesMap[mf.id].push({
                   id: `rep-${Date.now()}`,
@@ -1349,8 +1653,11 @@ export function renderMentorPage(container: HTMLElement): () => void {
                   h(
                     'div',
                     { className: 'flex items-center gap-2 flex-wrap' },
-                    mf.rating
-                      ? h('span', { className: 'tz-badge tz-badge-brand num' }, '★'.repeat(mf.rating) + '☆'.repeat(5 - mf.rating))
+                    typeof mf.rating === 'number'
+                      ? (() => {
+                          const clamped = Math.max(0, Math.min(5, Math.round(mf.rating)));
+                          return h('span', { className: 'tz-badge tz-badge-brand num' }, '★'.repeat(clamped) + '☆'.repeat(5 - clamped));
+                        })()
                       : null,
                     h(
                       'button',
@@ -1358,17 +1665,19 @@ export function renderMentorPage(container: HTMLElement): () => void {
                         type: 'button',
                         className: clsx('tz-btn tz-btn-sm', mf.status === 'Reviewed' ? 'tz-btn-ghost' : 'tz-btn-success'),
                         onClick: () => {
+                          const wasReviewed = mf.status === 'Reviewed';
                           updateState((s) => {
                             const target = s.mentorFeedback.find((x) => x.id === mf.id);
                             if (!target) return;
-                            if (target.status === 'Reviewed') {
+                            if (wasReviewed) {
                               target.status = 'Action Needed';
                             } else {
                               target.status = 'Reviewed';
                               target.reviewedAt = target.reviewedAt ?? new Date().toISOString();
                             }
                           });
-                          toast(mf.status === 'Reviewed' ? 'Marked Action Needed.' : 'Marked Reviewed / Resolved!', 'success');
+                          renderContent();
+                          toast(wasReviewed ? 'Marked Action Needed.' : 'Marked Reviewed / Resolved!', 'success');
                         },
                       },
                       icon(mf.status === 'Reviewed' ? 'rotate-ccw' : 'check', 13),

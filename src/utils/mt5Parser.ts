@@ -36,29 +36,32 @@ export interface MT5ParsedDocument {
 }
 
 export function decodeBufferToText(
-  input: ArrayBuffer | Uint8Array | string,
+  input: ArrayBuffer | Uint8Array | ArrayBufferView | string,
 ): string {
   return decodeBufferToTextRaw(input);
 }
 
 export function detectMT5SymbolMeta(symbol: string): MT5SymbolMeta {
-  return detectMT5SymbolMetaRaw(symbol) as MT5SymbolMeta;
+  return detectMT5SymbolMetaRaw(symbol) as unknown as MT5SymbolMeta;
 }
 
 export function parseMT5Timestamp(input: string | number | null | undefined): string | null {
   return parseMT5TimestampRaw(input);
 }
 
-export function parseMT5Number(input: string | number | null | undefined): number {
-  return parseMT5NumberRaw(input);
+export function parseMT5Number(
+  input: string | number | null | undefined,
+  locale?: string,
+): number {
+  return parseMT5NumberRaw(input, locale);
 }
 
 export function parseMT5HTMLReport(htmlText: string): MT5ParsedDocument {
-  return parseMT5HTMLReportRaw(htmlText) as MT5ParsedDocument;
+  return parseMT5HTMLReportRaw(htmlText) as unknown as MT5ParsedDocument;
 }
 
 export function parseMT5CSV(text: string): MT5ParsedDocument {
-  return parseMT5CSVRaw(text) as MT5ParsedDocument;
+  return parseMT5CSVRaw(text) as unknown as MT5ParsedDocument;
 }
 
 export function groupMT5DealsToTrades(
@@ -67,13 +70,18 @@ export function groupMT5DealsToTrades(
   accountId = 'acc-mt5',
   options: MT5GroupOptions = {},
 ): MT5ImportResult & { accountPatch: Partial<TradingAccount> } {
-  return groupMT5DealsToTradesRaw(payload, existingTrades, accountId, options) as MT5ImportResult & {
+  return groupMT5DealsToTradesRaw(
+    payload,
+    existingTrades,
+    accountId,
+    options,
+  ) as unknown as MT5ImportResult & {
     accountPatch: Partial<TradingAccount>;
   };
 }
 
 export function parseAndConvertMT5Report(
-  textOrBuffer: ArrayBuffer | Uint8Array | string,
+  textOrBuffer: ArrayBuffer | Uint8Array | ArrayBufferView | string,
   existingTrades: Trade[] = [],
   accountId = 'acc-mt5',
   options: MT5GroupOptions = {},
@@ -82,7 +90,12 @@ export function parseAndConvertMT5Report(
   format: 'html' | 'csv';
   account: MT5AccountInfo;
 } {
-  return parseAndConvertMT5ReportRaw(textOrBuffer, existingTrades, accountId, options) as MT5ImportResult & {
+  return parseAndConvertMT5ReportRaw(
+    textOrBuffer,
+    existingTrades,
+    accountId,
+    options,
+  ) as unknown as MT5ImportResult & {
     accountPatch: Partial<TradingAccount>;
     format: 'html' | 'csv';
     account: MT5AccountInfo;

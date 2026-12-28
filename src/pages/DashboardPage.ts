@@ -58,14 +58,52 @@ import {
   formatDate,
   formatDuration,
   formatPercent,
+  formatPips,
+  formatPoints,
   formatProfitFactor,
   formatR,
+  formatTicks,
   toDateKey,
 } from '../utils/formatters';
 
 /* ---------------------- Module-Level Local UI State ----------------------- */
 
-const TODAY_KEY = '2026-12-22';
+const NY_HOUR_MIN_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  hour: 'numeric',
+  minute: 'numeric',
+  hour12: false,
+});
+
+function getNYHourMinute(dt: Date): { hour: number; minute: number } {
+  const parts = NY_HOUR_MIN_FMT.formatToParts(dt);
+  const rawHour = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
+  const rawMinute = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+  return {
+    hour: Number.isFinite(rawHour) ? rawHour % 24 : 0,
+    minute: Number.isFinite(rawMinute) ? rawMinute % 60 : 0,
+  };
+}
+
+function getReferenceDateKey(trades: Trade[]): string {
+  const today = toDateKey(new Date().toISOString());
+  let latest = today;
+  for (const t of trades) {
+    const dk = toDateKey(t.closeTime || t.openTime);
+    if (dk && dk > latest) latest = dk;
+  }
+  return latest;
+}
+
+function parseDateKeyYearMonth(dateKey: string): { year: number; month: number } {
+  const parts = dateKey.split('-').map(Number);
+  const now = new Date();
+  const year = Number.isFinite(parts[0]) && parts[0] > 1900 ? parts[0] : now.getFullYear();
+  const month = Number.isFinite(parts[1]) && parts[1] >= 1 && parts[1] <= 12 ? parts[1] - 1 : now.getMonth();
+  return { year, month };
+}
+
+const initialRefYM = parseDateKeyYearMonth(toDateKey(new Date().toISOString()));
 
 interface DashboardLocalState {
   calendarYear: number;
@@ -73,6 +111,7 @@ interface DashboardLocalState {
   yearlyYear: number;
   dailyChartMode: 'bars' | 'combo';
   recentTab: 'recent' | 'open';
+  recentTabExplicit: boolean;
   reportDimension: 'playbook' | 'symbol' | 'session';
   calendarShowR: boolean;
   calendarShowWinPct: boolean;
@@ -84,11 +123,12 @@ interface DashboardLocalState {
 }
 
 const uiState: DashboardLocalState = {
-  calendarYear: 2026,
-  calendarMonth: 11, // December 2026
-  yearlyYear: 2026,
+  calendarYear: initialRefYM.year,
+  calendarMonth: initialRefYM.month,
+  yearlyYear: initialRefYM.year,
   dailyChartMode: 'bars',
   recentTab: 'recent',
+  recentTabExplicit: false,
   reportDimension: 'playbook',
   calendarShowR: false,
   calendarShowWinPct: true,
@@ -167,19 +207,49 @@ const KPI_FORMULAS: Partial<Record<DashboardWidgetType, string>> = {
 
 /* ----------------------------- Pure Helpers ------------------------------- */
 
+function sanitizeWidgetList(widgets: unknown): DashboardWidgetConfig[] {
+  if (!Array.isArray(widgets)) return [];
+  return widgets
+    .filter((w): w is DashboardWidgetConfig => {
+      if (!w || typeof w !== 'object' || Array.isArray(w)) return false;
+      const rec = w as Record<string, unknown>;
+      return (
+        typeof rec.id === 'string' &&
+        typeof rec.type === 'string' &&
+        (rec.section === 'kpi' || rec.section === 'main')
+      );
+    })
+    .map((w) => ({
+      ...w,
+      title: typeof w.title === 'string' ? w.title : w.type,
+      visible: Boolean(w.visible),
+      order: Number.isFinite(w.order) ? w.order : 0,
+      size: w.size === 'sm' || w.size === 'md' || w.size === 'lg' || w.size === 'full' ? w.size : 'md',
+    }));
+}
+
 function cloneTemplate(tpl: DashboardTemplate): DashboardTemplate {
   return {
-    id: tpl.id,
-    name: tpl.name,
-    description: tpl.description,
-    widgets: tpl.widgets.map((w) => ({ ...w })),
+    id: typeof tpl?.id === 'string' && tpl.id ? tpl.id : `tpl-${Date.now().toString(36)}`,
+    name: typeof tpl?.name === 'string' ? tpl.name : 'Untitled Template',
+    description: typeof tpl?.description === 'string' ? tpl.description : undefined,
+    widgets: sanitizeWidgetList(tpl?.widgets).map((w) => ({ ...w })),
   };
 }
 
 function getActiveTemplate(state: AppState): DashboardTemplate {
-  if (uiState.editMode && uiState.draftTemplate) return uiState.draftTemplate;
-  const found = state.dashboardTemplates.find((t) => t.id === state.activeTemplateId);
-  return found ?? state.dashboardTemplates[0] ?? createPresetTemplate('Default Pro', 'default');
+  const templates = Array.isArray(state.dashboardTemplates)
+    ? state.dashboardTemplates.filter((t): t is DashboardTemplate => Boolean(t && typeof t === 'object' && !Array.isArray(t)))
+    : [];
+  if (uiState.editMode && uiState.draftTemplate) {
+    if (templates.some((t) => t.id === uiState.draftTemplate!.id)) {
+      return uiState.draftTemplate;
+    }
+    uiState.editMode = false;
+    uiState.draftTemplate = null;
+  }
+  const found = templates.find((t) => t.id === state.activeTemplateId);
+  return found ?? templates[0] ?? createPresetTemplate('Default Pro', 'default');
 }
 
 function createPresetTemplate(
@@ -299,6 +369,37 @@ function createPresetTemplate(
   };
 }
 
+type UnitMode = 'ticks' | 'pips' | 'points';
+
+function isUnitMode(mode: DashboardViewMode): mode is UnitMode {
+  return mode === 'ticks' || mode === 'pips' || mode === 'points';
+}
+
+function getTradeUnitValue(t: Trade, mode: UnitMode): number | null {
+  const raw = mode === 'ticks' ? t.ticks : mode === 'pips' ? t.pips : t.points;
+  return Number.isFinite(raw) ? raw : null;
+}
+
+function sumTradesUnitValue(trades: Trade[], mode: UnitMode): { total: number; count: number } {
+  let total = 0;
+  let count = 0;
+  for (const t of trades) {
+    const v = getTradeUnitValue(t, mode);
+    if (v !== null) {
+      total += v;
+      count += 1;
+    }
+  }
+  return { total, count };
+}
+
+function formatUnitValue(val: number, mode: UnitMode, compact = false, signed = true): string {
+  if (!Number.isFinite(val)) return '—';
+  if (mode === 'ticks') return formatTicks(val, compact ? 0 : 1, signed);
+  if (mode === 'pips') return formatPips(val, compact ? 0 : 1, signed);
+  return formatPoints(val, compact ? 1 : 2, signed);
+}
+
 /**
  * Formats a scalar P&L figure according to global viewMode + privacy + currency.
  */
@@ -306,7 +407,15 @@ function fmtPnl(
   usd: number,
   mode: DashboardViewMode,
   currency: AppState['settings']['currency'],
-  ctx?: { initialBalance?: number; totalR?: number; compact?: boolean; signed?: boolean; trade?: Trade; initialRisk?: number },
+  ctx?: {
+    initialBalance?: number;
+    totalR?: number;
+    unitValue?: number;
+    compact?: boolean;
+    signed?: boolean;
+    trade?: Trade;
+    initialRisk?: number;
+  },
 ): string {
   const signed = ctx?.signed ?? true;
   if (mode === 'privacy') return '••••';
@@ -319,20 +428,25 @@ function fmtPnl(
     return formatPercent(pct, Math.abs(pct) >= 100 ? 1 : 2, signed);
   }
   if (mode === 'r_multiple') {
-    if (ctx?.totalR !== undefined) return formatR(ctx.totalR, 2, signed);
-    if (ctx?.trade) return formatR(ctx.trade.realizedR, 2, signed);
+    if (ctx?.totalR !== undefined && Number.isFinite(ctx.totalR)) return formatR(ctx.totalR, 2, signed);
+    if (ctx?.trade && Number.isFinite(ctx.trade.realizedR)) return formatR(ctx.trade.realizedR, 2, signed);
     return formatDisplayMetric(usd, mode, {
       initialBalance: ctx?.initialBalance,
       initialRisk: ctx?.initialRisk,
       signed,
     });
   }
-  return formatDisplayMetric(usd, mode, {
-    initialBalance: ctx?.initialBalance,
-    initialRisk: ctx?.initialRisk,
-    trade: ctx?.trade,
-    signed,
-  });
+  if (isUnitMode(mode)) {
+    if (ctx?.unitValue !== undefined && Number.isFinite(ctx.unitValue)) {
+      return formatUnitValue(ctx.unitValue, mode, Boolean(ctx.compact), signed);
+    }
+    if (ctx?.trade) {
+      const uv = getTradeUnitValue(ctx.trade, mode);
+      if (uv !== null) return formatUnitValue(uv, mode, Boolean(ctx.compact), signed);
+    }
+    return formatCurrency(usd, currency, { signed, compact: ctx?.compact });
+  }
+  return formatCurrency(usd, currency, { signed, compact: ctx?.compact });
 }
 
 function fmtMoneyStrict(
@@ -342,16 +456,30 @@ function fmtMoneyStrict(
   compact = false,
   signed = false,
   initialBalance?: number,
+  unitOrRValue?: number,
 ): string {
   if (mode === 'privacy') return '••••';
   if (mode === 'dollars') {
     return formatCurrency(usd, currency, { compact, signed });
   }
-  return formatDisplayMetric(usd, mode, {
-    initialBalance,
-    signed,
-    compact,
-  });
+  if (mode === 'percentage') {
+    const base = initialBalance && initialBalance > 0 ? initialBalance : 100000;
+    const pct = (usd / base) * 100;
+    return formatPercent(pct, Math.abs(pct) >= 100 ? 1 : 2, signed);
+  }
+  if (mode === 'r_multiple') {
+    if (unitOrRValue !== undefined && Number.isFinite(unitOrRValue)) {
+      return formatR(unitOrRValue, compact ? 1 : 2, signed);
+    }
+    return formatCurrency(usd, currency, { compact, signed });
+  }
+  if (isUnitMode(mode)) {
+    if (unitOrRValue !== undefined && Number.isFinite(unitOrRValue)) {
+      return formatUnitValue(unitOrRValue, mode, compact, signed);
+    }
+    return formatCurrency(usd, currency, { compact, signed });
+  }
+  return formatCurrency(usd, currency, { compact, signed });
 }
 
 function aggregateUnitValue(
@@ -368,6 +496,9 @@ function aggregateUnitValue(
   if (mode === 'r_multiple') {
     return agg.totalR;
   }
+  if (isUnitMode(mode)) {
+    return sumTradesUnitValue(agg.trades, mode).total;
+  }
   return useCumulative ? agg.cumulativePnl : agg.netPnl;
 }
 
@@ -375,6 +506,14 @@ function buildDailyRSeries(daily: DailyAggregate[]): number[] {
   let run = 0;
   return daily.map((d) => {
     run += d.totalR;
+    return Number(run.toFixed(2));
+  });
+}
+
+function buildDailyUnitSeries(daily: DailyAggregate[], mode: UnitMode): number[] {
+  let run = 0;
+  return daily.map((d) => {
+    run += sumTradesUnitValue(d.trades, mode).total;
     return Number(run.toFixed(2));
   });
 }
@@ -418,7 +557,7 @@ function buildMiniRingSvg(greenPct: number, redPct: number, size = 48): string {
   `;
 }
 
-function getDateRangeLabel(state: AppState, closedTrades: Trade[]): string {
+function getDateRangeLabel(state: AppState, closedTrades: Trade[], refDateKey: string): string {
   const preset = state.filters.dateRangePreset;
   if (preset === 'custom' && (state.filters.startDate || state.filters.endDate)) {
     const s = state.filters.startDate ? formatDate(state.filters.startDate, 'short') : 'Start';
@@ -433,7 +572,7 @@ function getDateRangeLabel(state: AppState, closedTrades: Trade[]): string {
     const last = sorted[sorted.length - 1].closeTime ?? sorted[sorted.length - 1].openTime;
     return `${formatDate(first, 'short')} – ${formatDate(last, 'medium')}`;
   }
-  const bounds = resolveDateBounds(state.filters, TODAY_KEY);
+  const bounds = resolveDateBounds(state.filters, refDateKey);
   if (bounds.start && bounds.end) {
     return `${formatDate(bounds.start, 'short')} – ${formatDate(bounds.end, 'medium')}`;
   }
@@ -669,6 +808,8 @@ function openCreateTemplateModal(onCreated: (newId: string) => void): void {
             }
             const tpl = createPresetTemplate(cleanName, selectedPreset, active);
             if (descInput.value.trim()) tpl.description = descInput.value.trim();
+            uiState.editMode = false;
+            uiState.draftTemplate = null;
             updateState((s) => {
               s.dashboardTemplates.push(tpl);
               s.activeTemplateId = tpl.id;
@@ -735,7 +876,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
   const saveEditMode = () => {
     if (!uiState.draftTemplate) return;
     const saved = cloneTemplate(uiState.draftTemplate);
-    saved.name = saved.name.trim() || 'Untitled Template';
+    saved.name = (typeof saved.name === 'string' ? saved.name : '').trim() || 'Untitled Template';
     // Re-normalize order integers cleanly per section
     saved.widgets
       .filter((w) => w.section === 'kpi')
@@ -769,6 +910,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
       return;
     }
     const target = state.dashboardTemplates.find((t) => t.id === targetId);
+    if (!target) return;
     uiState.editMode = false;
     uiState.draftTemplate = null;
     updateState((s) => {
@@ -777,7 +919,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
         s.activeTemplateId = s.dashboardTemplates[0].id;
       }
     });
-    toast(`Deleted template "${target?.name ?? 'Template'}"`, 'info');
+    toast(`Deleted template "${target.name}"`, 'info');
   };
 
   const moveWidget = (widgetId: string, direction: -1 | 1) => {
@@ -791,14 +933,10 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     const idx = sectionItems.findIndex((w) => w.id === widgetId);
     const swapIdx = idx + direction;
     if (idx < 0 || swapIdx < 0 || swapIdx >= sectionItems.length) return;
-    const tmp = sectionItems[idx].order;
-    sectionItems[idx].order = sectionItems[swapIdx].order;
-    sectionItems[swapIdx].order = tmp;
-    if (sectionItems[idx].order === sectionItems[swapIdx].order) {
-      sectionItems.forEach((w, i) => {
-        w.order = i;
-      });
-    }
+    [sectionItems[idx], sectionItems[swapIdx]] = [sectionItems[swapIdx], sectionItems[idx]];
+    sectionItems.forEach((w, i) => {
+      w.order = i;
+    });
     rerenderLocal();
   };
 
@@ -814,9 +952,14 @@ export function renderDashboardPage(container: HTMLElement): () => void {
   const toggleWidgetVisibility = (meta: WidgetCatalogMeta, nextVisible?: boolean) => {
     const draft = uiState.draftTemplate;
     if (!draft) return;
-    const existing = draft.widgets.find((w) => w.type === meta.type);
-    if (existing) {
-      existing.visible = nextVisible !== undefined ? nextVisible : !existing.visible;
+    const matching = draft.widgets.filter((w) => w.type === meta.type);
+    if (matching.length > 0) {
+      const shouldShow = nextVisible !== undefined ? nextVisible : !matching.some((w) => w.visible);
+      if (shouldShow) {
+        matching[0].visible = true;
+      } else {
+        for (const w of matching) w.visible = false;
+      }
     } else if (nextVisible !== false) {
       const sameSection = draft.widgets.filter((w) => w.section === meta.section);
       const maxOrder = sameSection.reduce((m, w) => Math.max(m, w.order), -1);
@@ -874,7 +1017,6 @@ export function renderDashboardPage(container: HTMLElement): () => void {
       h(
         'div',
         { className: 'flex items-center gap-1', style: { minWidth: '0', flex: '1 1 auto' } },
-        icon('grip-vertical', 12, 'text-brand'),
         h(
           'span',
           {
@@ -971,7 +1113,13 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     mode: DashboardViewMode,
     currency: AppState['settings']['currency'],
     compact = false,
+    closedTrades: Trade[] = [],
   ): HTMLElement => {
+    const unitSum = isUnitMode(mode) ? sumTradesUnitValue(closedTrades, mode) : null;
+    const totalUnits = unitSum && unitSum.count > 0 ? unitSum.total : undefined;
+    const avgUnits = unitSum && unitSum.count > 0 ? unitSum.total / unitSum.count : undefined;
+    const costMode: DashboardViewMode =
+      mode === 'privacy' ? 'privacy' : mode === 'percentage' ? 'percentage' : 'dollars';
     const tip = KPI_FORMULAS[widget.type] ?? widget.title;
     const card = h('div', {
       className: 'tz-kpi-card',
@@ -1000,12 +1148,14 @@ export function renderDashboardPage(container: HTMLElement): () => void {
       const valText = fmtPnl(metrics.netPnl, mode, currency, {
         initialBalance: metrics.initialBalance,
         totalR: metrics.totalR,
+        unitValue: totalUnits,
         signed: true,
       });
+      const headlineMetric = isUnitMode(mode) && totalUnits !== undefined ? totalUnits : mode === 'r_multiple' ? metrics.totalR : metrics.netPnl;
       const valEl = h(
         'div',
         {
-          className: clsx('tz-kpi-value', mode === 'privacy' ? 'text-primary' : pnlToneClass(metrics.netPnl)),
+          className: clsx('tz-kpi-value', mode === 'privacy' ? 'text-primary' : pnlToneClass(headlineMetric)),
         },
         valText,
       );
@@ -1021,11 +1171,12 @@ export function renderDashboardPage(container: HTMLElement): () => void {
               metrics.roiPct >= 0 ? '▲ ' : '▼ ',
               formatPercent(metrics.roiPct, 2, true),
             );
-      const grossLabel = fmtMoneyStrict(metrics.grossPnl, mode, currency, true, true, metrics.initialBalance);
+      const grossLabel = fmtMoneyStrict(metrics.grossPnl, costMode, currency, true, true, metrics.initialBalance);
+      const swapLabel = fmtMoneyStrict(metrics.totalSwap, costMode, currency, true, true, metrics.initialBalance);
       const feesVal = metrics.totalCommissions + metrics.totalFees;
       const feesLabel = fmtMoneyStrict(
         feesVal,
-        mode,
+        costMode,
         currency,
         true,
         false,
@@ -1038,6 +1189,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
           'div',
           { className: 'flex items-center gap-2 flex-wrap num', style: { fontSize: '11px', lineHeight: '1.25' } },
           h('span', { className: 'nowrap' }, `GP ${grossLabel}`),
+          h('span', { className: 'text-subtle nowrap' }, `Swap ${swapLabel}`),
           h('span', { className: 'text-subtle nowrap' }, `Fees ${feesLabel}`),
         ),
         roiChip,
@@ -1166,13 +1318,18 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     }
 
     if (widget.type === 'kpi_avg_win_loss') {
-      const ratioStr = metrics.avgLoss > 0 || metrics.avgWin > 0 ? `${metrics.avgWinLossRatio.toFixed(2)}` : '0.00';
+      const ratioStr =
+        metrics.avgLoss > 0
+          ? `${metrics.avgWinLossRatio.toFixed(2)}x`
+          : metrics.avgWin > 0
+            ? '∞'
+            : '0.00x';
       const barHost = h('div', { style: { width: '100%' } });
       header.appendChild(
         h(
           'span',
           { className: 'text-sm font-bold num text-primary' },
-          `${ratioStr}x`,
+          ratioStr,
         ),
       );
       card.append(header, barHost);
@@ -1237,12 +1394,14 @@ export function renderDashboardPage(container: HTMLElement): () => void {
           mode === 'privacy' ? '••••' : `Avg ${formatR(metrics.avgRealizedR)}`,
         ),
       );
+      const expHeadline = isUnitMode(mode) && avgUnits !== undefined ? avgUnits : mode === 'r_multiple' ? metrics.avgRealizedR : metrics.expectancy;
       const val = h(
         'div',
-        { className: clsx('tz-kpi-value', mode === 'privacy' ? 'text-primary' : pnlToneClass(metrics.expectancy)), style: compact ? { fontSize: '1.2rem' } : undefined },
+        { className: clsx('tz-kpi-value', mode === 'privacy' ? 'text-primary' : pnlToneClass(expHeadline)), style: compact ? { fontSize: '1.2rem' } : undefined },
         fmtPnl(metrics.expectancy, mode, currency, {
           initialBalance: metrics.initialBalance,
           totalR: metrics.avgRealizedR,
+          unitValue: avgUnits,
           signed: true,
         }),
       );
@@ -1257,17 +1416,24 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     }
 
     // kpi_recovery_factor
+    const isInfiniteRecovery = metrics.maxDrawdown <= 0 && metrics.netPnl > 0;
+    const recText =
+      metrics.maxDrawdown > 0
+        ? `${metrics.recoveryFactor.toFixed(2)}x`
+        : isInfiniteRecovery
+          ? '∞'
+          : '0.00x';
     const tierLabel =
-      metrics.recoveryFactor >= 4 ? 'Elite' : metrics.recoveryFactor >= 2 ? 'Strong' : metrics.recoveryFactor >= 1 ? 'Fair' : 'Watch';
+      isInfiniteRecovery || metrics.recoveryFactor >= 4 ? 'Elite' : metrics.recoveryFactor >= 2 ? 'Strong' : metrics.recoveryFactor >= 1 ? 'Fair' : 'Watch';
     const tierBadge =
-      metrics.recoveryFactor >= 4 ? 'tz-badge-brand' : metrics.recoveryFactor >= 2 ? 'tz-badge-win' : metrics.recoveryFactor >= 1 ? 'tz-badge-warn' : 'tz-badge-loss';
+      isInfiniteRecovery || metrics.recoveryFactor >= 4 ? 'tz-badge-brand' : metrics.recoveryFactor >= 2 ? 'tz-badge-win' : metrics.recoveryFactor >= 1 ? 'tz-badge-warn' : 'tz-badge-loss';
     header.appendChild(
       h('span', { className: clsx('tz-badge', tierBadge), style: { fontSize: '10px' } }, tierLabel),
     );
     const val = h(
       'div',
       { className: 'tz-kpi-value', style: compact ? { fontSize: '1.2rem' } : undefined },
-      `${metrics.recoveryFactor.toFixed(2)}x`,
+      recText,
     );
     const meta = h(
       'div',
@@ -1279,7 +1445,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
           ? 'Balance ••••'
           : mode === 'dollars'
             ? `Balance ${formatCurrency(metrics.currentBalance, currency, { compact: true, signed: false })}`
-            : `Net ${fmtPnl(metrics.netPnl, mode, currency, { initialBalance: metrics.initialBalance, totalR: metrics.totalR, compact: true, signed: true })}`,
+            : `Net ${fmtPnl(metrics.netPnl, mode, currency, { initialBalance: metrics.initialBalance, totalR: metrics.totalR, unitValue: totalUnits, compact: true, signed: true })}`,
       ),
       h('span', { className: 'num text-subtle' }, `Sharpe ${metrics.sharpeApprox.toFixed(2)}`),
     );
@@ -1396,16 +1562,25 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     metrics: DashboardMetrics,
     mode: DashboardViewMode,
     currency: AppState['settings']['currency'],
+    closedTrades: Trade[],
   ): HTMLElement => {
     const chartHost = h('div', { style: { width: '100%', minHeight: '220px' } });
     const rSeries = buildDailyRSeries(daily);
+    const unitSeries = isUnitMode(mode) ? buildDailyUnitSeries(daily, mode) : null;
+    const totalUnits = isUnitMode(mode) ? sumTradesUnitValue(closedTrades, mode).total : undefined;
     const points = daily.map((d, i) => {
-      const y = mode === 'r_multiple' ? rSeries[i] : aggregateUnitValue(d, mode, metrics.initialBalance, true);
+      const y =
+        mode === 'r_multiple'
+          ? rSeries[i]
+          : unitSeries
+            ? unitSeries[i]
+            : aggregateUnitValue(d, mode, metrics.initialBalance, true);
+      const dayUnit = isUnitMode(mode) ? sumTradesUnitValue(d.trades, mode).total : undefined;
       return {
         label: formatDate(d.date, 'short'),
         value: y,
         tooltipLines: [
-          `Daily: ${fmtPnl(d.netPnl, mode, currency, { initialBalance: metrics.initialBalance, totalR: d.totalR })}`,
+          `Daily: ${fmtPnl(d.netPnl, mode, currency, { initialBalance: metrics.initialBalance, totalR: d.totalR, unitValue: dayUnit })}`,
           `${d.tradeCount} trades · ${d.winRate.toFixed(0)}% WR`,
         ],
       };
@@ -1425,8 +1600,8 @@ export function renderDashboardPage(container: HTMLElement): () => void {
         ),
         h(
           'span',
-          { className: clsx('tz-badge', metrics.netPnl >= 0 ? 'tz-badge-win' : 'tz-badge-loss') },
-          fmtPnl(metrics.netPnl, mode, currency, { initialBalance: metrics.initialBalance, totalR: metrics.totalR, compact: true }),
+          { className: clsx('tz-badge', mode === 'privacy' ? 'tz-badge-neutral' : (isUnitMode(mode) ? (totalUnits ?? 0) : mode === 'r_multiple' ? metrics.totalR : metrics.netPnl) >= 0 ? 'tz-badge-win' : 'tz-badge-loss') },
+          fmtPnl(metrics.netPnl, mode, currency, { initialBalance: metrics.initialBalance, totalR: metrics.totalR, unitValue: totalUnits, compact: true }),
         ),
       ),
       h('div', { className: 'tz-card-body', style: { display: 'flex', alignItems: 'center' } }, chartHost),
@@ -1444,9 +1619,9 @@ export function renderDashboardPage(container: HTMLElement): () => void {
               ? formatPercent(v, 2, true)
               : mode === 'r_multiple'
                 ? formatR(v, 2, true)
-                : mode === 'dollars'
-                  ? formatCurrency(v, currency, { signed: true, compact: true })
-                  : formatDisplayMetric(v, mode, { initialBalance: metrics.initialBalance, signed: true, compact: true }),
+                : isUnitMode(mode)
+                  ? formatUnitValue(v, mode, false, true)
+                  : formatCurrency(v, currency, { signed: true, compact: true }),
         yTickFormatter: (v) =>
           mode === 'privacy'
             ? '••'
@@ -1454,9 +1629,9 @@ export function renderDashboardPage(container: HTMLElement): () => void {
               ? `${v.toFixed(1)}%`
               : mode === 'r_multiple'
                 ? `${v.toFixed(0)}R`
-                : mode === 'dollars'
-                  ? formatCurrency(v, currency, { compact: true, signed: v < 0 })
-                  : formatDisplayMetric(v, mode, { initialBalance: metrics.initialBalance, compact: true, signed: v < 0 }),
+                : isUnitMode(mode)
+                  ? formatUnitValue(v, mode, true, v < 0)
+                  : formatCurrency(v, currency, { compact: true, signed: v < 0 }),
       }),
     );
     return card;
@@ -1467,9 +1642,17 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     metrics: DashboardMetrics,
     mode: DashboardViewMode,
     currency: AppState['settings']['currency'],
+    closedTrades: Trade[],
   ): HTMLElement => {
     const chartHost = h('div', { style: { width: '100%', minHeight: '220px' } });
     const rSeries = buildDailyRSeries(daily);
+    const unitSeries = isUnitMode(mode) ? buildDailyUnitSeries(daily, mode) : null;
+    const totalUnits = isUnitMode(mode) ? sumTradesUnitValue(closedTrades, mode).total : undefined;
+    const avgDailyR = metrics.totalTradingDays > 0 ? metrics.totalR / metrics.totalTradingDays : 0;
+    const avgDailyUnit =
+      totalUnits !== undefined && metrics.totalTradingDays > 0
+        ? totalUnits / metrics.totalTradingDays
+        : undefined;
 
     const toggle = h(
       'div',
@@ -1517,7 +1700,12 @@ export function renderDashboardPage(container: HTMLElement): () => void {
           h(
             'div',
             { className: 'tz-card-subtitle num' },
-            `Avg ${fmtPnl(metrics.avgDailyPnl, mode, currency, { initialBalance: metrics.initialBalance, compact: true })} / day`,
+            `Avg ${fmtPnl(metrics.avgDailyPnl, mode, currency, {
+              initialBalance: metrics.initialBalance,
+              totalR: avgDailyR,
+              unitValue: avgDailyUnit,
+              compact: true,
+            })} / day`,
           ),
         ),
         toggle,
@@ -1532,15 +1720,34 @@ export function renderDashboardPage(container: HTMLElement): () => void {
           ? formatPercent(v, 2, true)
           : mode === 'r_multiple'
             ? formatR(v, 2, true)
-            : mode === 'dollars'
-              ? formatCurrency(v, currency, { signed: true, compact: true })
-              : formatDisplayMetric(v, mode, { initialBalance: metrics.initialBalance, signed: true, compact: true });
+            : isUnitMode(mode)
+              ? formatUnitValue(v, mode, false, true)
+              : formatCurrency(v, currency, { signed: true, compact: true });
+
+    const tickFmt = (v: number) =>
+      mode === 'privacy'
+        ? '••'
+        : mode === 'percentage'
+          ? `${v.toFixed(1)}%`
+          : mode === 'r_multiple'
+            ? `${v.toFixed(0)}R`
+            : isUnitMode(mode)
+              ? formatUnitValue(v, mode, true, v < 0)
+              : formatCurrency(v, currency, { compact: true, signed: v < 0 });
 
     if (uiState.dailyChartMode === 'combo') {
       const comboData = daily.map((d, i) => ({
         label: formatDate(d.date, 'short'),
-        barValue: mode === 'r_multiple' ? d.totalR : aggregateUnitValue(d, mode, metrics.initialBalance, false),
-        lineValue: mode === 'r_multiple' ? rSeries[i] : aggregateUnitValue(d, mode, metrics.initialBalance, true),
+        barValue:
+          mode === 'r_multiple'
+            ? d.totalR
+            : aggregateUnitValue(d, mode, metrics.initialBalance, false),
+        lineValue:
+          mode === 'r_multiple'
+            ? rSeries[i]
+            : unitSeries
+              ? unitSeries[i]
+              : aggregateUnitValue(d, mode, metrics.initialBalance, true),
         tooltipLines: [`${d.tradeCount} trades · ${d.winRate.toFixed(0)}% WR`],
       }));
       trackChart(
@@ -1548,6 +1755,8 @@ export function renderDashboardPage(container: HTMLElement): () => void {
           height: 235,
           barFormatter: valFmt,
           lineFormatter: valFmt,
+          barTickFormatter: tickFmt,
+          lineTickFormatter: tickFmt,
           barLabel: 'Daily P&L',
           lineLabel: 'Cumulative',
         }),
@@ -1555,23 +1764,17 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     } else {
       const bars = daily.map((d) => ({
         label: formatDate(d.date, 'short'),
-        value: mode === 'r_multiple' ? d.totalR : aggregateUnitValue(d, mode, metrics.initialBalance, false),
+        value:
+          mode === 'r_multiple'
+            ? d.totalR
+            : aggregateUnitValue(d, mode, metrics.initialBalance, false),
         tooltipLines: [`${d.tradeCount} trades · ${d.winCount}W / ${d.lossCount}L (${d.winRate.toFixed(0)}%)`],
       }));
       trackChart(
         renderBarChart(chartHost, bars, {
           height: 235,
           valueFormatter: valFmt,
-          yTickFormatter: (v) =>
-            mode === 'privacy'
-              ? '••'
-              : mode === 'percentage'
-                ? `${v.toFixed(1)}%`
-                : mode === 'r_multiple'
-                  ? `${v.toFixed(0)}R`
-                  : mode === 'dollars'
-                    ? formatCurrency(v, currency, { compact: true, signed: v < 0 })
-                    : formatDisplayMetric(v, mode, { initialBalance: metrics.initialBalance, compact: true, signed: v < 0 }),
+          yTickFormatter: tickFmt,
         }),
       );
     }
@@ -1583,6 +1786,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     filteredTrades: Trade[],
     state: AppState,
     mode: DashboardViewMode,
+    refDateKey: string,
   ): HTMLElement => {
     const currency = state.settings.currency;
     const cal = buildCalendarMonth(
@@ -1590,15 +1794,42 @@ export function renderDashboardPage(container: HTMLElement): () => void {
       uiState.calendarYear,
       uiState.calendarMonth,
       state.journalEntries,
-      TODAY_KEY,
-    );
-
-    const maxAbsMonth = Math.max(
-      250,
-      ...cal.weeks.flatMap((w) => w.days.filter((d) => d.inCurrentMonth && d.tradeCount > 0).map((d) => Math.abs(d.netPnl))),
+      refDateKey,
     );
 
     const effectiveR = uiState.calendarShowR || mode === 'r_multiple';
+    const effectiveUnit = !effectiveR && isUnitMode(mode);
+
+    const cellUnitTotal = (cell: CalendarDayCell): number =>
+      effectiveUnit && cell.aggregate ? sumTradesUnitValue(cell.aggregate.trades, mode).total : 0;
+
+    const cellDisplayVal = (cell: CalendarDayCell): number =>
+      effectiveR ? cell.totalR : effectiveUnit ? cellUnitTotal(cell) : cell.netPnl;
+
+    const monthTotalR = cal.weeks.reduce(
+      (s, w) => s + w.days.filter((d) => d.inCurrentMonth).reduce((a, b) => a + b.totalR, 0),
+      0,
+    );
+    const monthTotalUnits = cal.weeks.reduce(
+      (s, w) => s + w.days.filter((d) => d.inCurrentMonth).reduce((a, b) => a + cellUnitTotal(b), 0),
+      0,
+    );
+    const monthDisplayVal = effectiveR ? monthTotalR : effectiveUnit ? monthTotalUnits : cal.monthTotalPnl;
+
+    const fmtCalVal = (usdVal: number, displayVal: number, compact: boolean): string => {
+      if (mode === 'privacy') return '••••';
+      if (effectiveR) return formatR(displayVal, compact ? 1 : 2, true);
+      if (effectiveUnit && isUnitMode(mode)) return formatUnitValue(displayVal, mode, compact, true);
+      return fmtMoneyStrict(usdVal, mode, currency, compact, true, undefined, displayVal);
+    };
+
+    const maxAbsFloor = effectiveR ? 1 : effectiveUnit ? 10 : 250;
+    const maxAbsMonth = Math.max(
+      maxAbsFloor,
+      ...cal.weeks.flatMap((w) =>
+        w.days.filter((d) => d.inCurrentMonth && d.tradeCount > 0).map((d) => Math.abs(cellDisplayVal(d))),
+      ),
+    );
 
     const shiftMonth = (delta: number) => {
       const dt = new Date(Date.UTC(uiState.calendarYear, uiState.calendarMonth + delta, 1));
@@ -1634,8 +1865,9 @@ export function renderDashboardPage(container: HTMLElement): () => void {
             type: 'button',
             className: 'tz-btn tz-btn-secondary tz-btn-sm',
             onClick: () => {
-              uiState.calendarYear = 2026;
-              uiState.calendarMonth = 11;
+              const ym = parseDateKeyYearMonth(refDateKey);
+              uiState.calendarYear = ym.year;
+              uiState.calendarMonth = ym.month;
               rerenderLocal();
             },
           },
@@ -1650,12 +1882,12 @@ export function renderDashboardPage(container: HTMLElement): () => void {
           {
             className: 'tz-cal-stats-pill',
             style: {
-              background: cal.monthTotalPnl >= 0 ? 'var(--profit-bg)' : 'var(--loss-bg)',
-              borderColor: cal.monthTotalPnl >= 0 ? 'var(--profit-border)' : 'var(--loss-border)',
-              color: cal.monthTotalPnl >= 0 ? 'var(--profit-strong)' : 'var(--loss-strong)',
+              background: mode === 'privacy' ? 'var(--bg-subtle)' : monthDisplayVal >= 0 ? 'var(--profit-bg)' : 'var(--loss-bg)',
+              borderColor: mode === 'privacy' ? 'var(--border)' : monthDisplayVal >= 0 ? 'var(--profit-border)' : 'var(--loss-border)',
+              color: mode === 'privacy' ? 'var(--text-primary)' : monthDisplayVal >= 0 ? 'var(--profit-strong)' : 'var(--loss-strong)',
             },
           },
-          `Monthly: ${mode === 'privacy' ? '••••' : effectiveR ? formatR(cal.weeks.reduce((s, w) => s + w.days.filter((d) => d.inCurrentMonth).reduce((a, b) => a + b.totalR, 0), 0)) : fmtMoneyStrict(cal.monthTotalPnl, mode, currency, false, true)}`,
+          `Monthly: ${fmtCalVal(cal.monthTotalPnl, monthDisplayVal, false)}`,
         ),
         h('span', { className: 'tz-cal-stats-pill text-secondary' }, `${cal.monthTradingDays} days`),
         h(
@@ -1699,13 +1931,14 @@ export function renderDashboardPage(container: HTMLElement): () => void {
 
     const cellFillBg = (cell: CalendarDayCell): string | undefined => {
       if (cell.tradeCount === 0 || !cell.inCurrentMonth) return undefined;
-      const ratio = Math.abs(cell.netPnl) / maxAbsMonth;
-      if (cell.netPnl > 0) {
+      const val = cellDisplayVal(cell);
+      const ratio = Math.abs(val) / maxAbsMonth;
+      if (val > 0) {
         if (ratio > 0.6) return 'var(--calendar-win-3)';
         if (ratio > 0.28) return 'var(--calendar-win-2)';
         return 'var(--calendar-win-1)';
       }
-      if (cell.netPnl < 0) {
+      if (val < 0) {
         if (ratio > 0.6) return 'var(--calendar-loss-3)';
         if (ratio > 0.28) return 'var(--calendar-loss-2)';
         return 'var(--calendar-loss-1)';
@@ -1716,11 +1949,12 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     for (const week of cal.weeks) {
       for (const cell of week.days) {
         const hasTrades = cell.tradeCount > 0;
+        const val = cellDisplayVal(cell);
         const toneClass = !hasTrades
           ? ''
-          : cell.netPnl > 0
+          : val > 0
             ? 'tz-cal-cell-win'
-            : cell.netPnl < 0
+            : val < 0
               ? 'tz-cal-cell-loss'
               : 'tz-cal-cell-be';
         const btn = h(
@@ -1735,7 +1969,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
             ),
             style: cellFillBg(cell) ? { background: cellFillBg(cell) } : undefined,
             title: hasTrades
-              ? `${cell.date}: ${mode === 'privacy' ? '••••' : effectiveR ? formatR(cell.totalR, 2, true) : fmtMoneyStrict(cell.netPnl, mode, currency, false, true)} · ${cell.tradeCount} trade(s) — Click for Daily Journal`
+              ? `${cell.date}: ${fmtCalVal(cell.netPnl, val, false)} · ${cell.tradeCount} trade(s) — Click for Daily Journal`
               : `${cell.date} — Click to open Daily Journal`,
             onClick: () => setRoute('daily-journal', { date: cell.date }),
           },
@@ -1774,14 +2008,10 @@ export function renderDashboardPage(container: HTMLElement): () => void {
                   {
                     className: clsx(
                       'tz-cal-day-pnl truncate',
-                      mode === 'privacy' ? 'text-primary' : cell.netPnl > 0 ? 'text-profit' : cell.netPnl < 0 ? 'text-loss' : 'text-secondary',
+                      mode === 'privacy' ? 'text-primary' : val > 0 ? 'text-profit' : val < 0 ? 'text-loss' : 'text-secondary',
                     ),
                   },
-                  mode === 'privacy'
-                    ? '••••'
-                    : effectiveR
-                      ? formatR(cell.totalR, 1, true)
-                      : fmtMoneyStrict(cell.netPnl, mode, currency, true, true),
+                  fmtCalVal(cell.netPnl, val, true),
                 ),
                 h(
                   'div',
@@ -1798,20 +2028,24 @@ export function renderDashboardPage(container: HTMLElement): () => void {
       const weekR = week.days
         .filter((d) => d.inCurrentMonth)
         .reduce((sum, d) => sum + d.totalR, 0);
+      const weekUnits = week.days
+        .filter((d) => d.inCurrentMonth)
+        .reduce((sum, d) => sum + cellUnitTotal(d), 0);
+      const weekVal = effectiveR ? weekR : effectiveUnit ? weekUnits : week.netPnl;
       const weekTint =
         week.tradingDays === 0
           ? 'var(--bg-subtle)'
-          : week.netPnl > 0
+          : weekVal > 0
             ? 'var(--profit-bg)'
-            : week.netPnl < 0
+            : weekVal < 0
               ? 'var(--loss-bg)'
               : 'var(--bg-subtle)';
       const weekBorder =
         week.tradingDays === 0
           ? 'var(--border-subtle)'
-          : week.netPnl > 0
+          : weekVal > 0
             ? 'var(--profit-border)'
-            : week.netPnl < 0
+            : weekVal < 0
               ? 'var(--loss-border)'
               : 'var(--border)';
 
@@ -1832,20 +2066,14 @@ export function renderDashboardPage(container: HTMLElement): () => void {
                   ? 'text-subtle'
                   : mode === 'privacy'
                     ? 'text-primary'
-                    : week.netPnl > 0
+                    : weekVal > 0
                       ? 'text-profit'
-                      : week.netPnl < 0
+                      : weekVal < 0
                         ? 'text-loss'
                         : 'text-secondary',
               ),
             },
-            week.tradingDays === 0
-              ? '—'
-              : mode === 'privacy'
-                ? '••••'
-                : effectiveR
-                  ? formatR(weekR, 1, true)
-                  : fmtMoneyStrict(week.netPnl, mode, currency, true, true),
+            week.tradingDays === 0 ? '—' : fmtCalVal(week.netPnl, weekVal, true),
           ),
           h(
             'span',
@@ -1868,9 +2096,18 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     );
   };
 
-  const buildProgressTrackerWidget = (state: AppState): HTMLElement => {
-    const allLive = state.trades.filter((t) => !t.isBacktest);
-    const summary = buildProgressTracker(allLive, state.journalEntries, state.playbooks, 70, TODAY_KEY);
+  const buildProgressTrackerWidget = (
+    state: AppState,
+    refDateKey: string,
+    initialBalance: number,
+  ): HTMLElement => {
+    const scopedTrades = state.trades.filter((t) => {
+      if (t.status === 'Open') return false;
+      if (!state.filters.includeBacktest && t.isBacktest) return false;
+      if (state.filters.accountIds.length > 0 && !state.filters.accountIds.includes(t.accountId)) return false;
+      return true;
+    });
+    const summary = buildProgressTracker(scopedTrades, state.journalEntries, state.playbooks, 70, refDateKey, initialBalance);
     const heatmapHost = h('div', { style: { width: '100%', overflowX: 'auto' } });
 
     const cells = summary.days.map((d) => ({
@@ -1937,7 +2174,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
           {
             type: 'button',
             className: 'tz-btn tz-btn-secondary tz-btn-sm',
-            onClick: () => setRoute('daily-journal', { date: TODAY_KEY }),
+            onClick: () => setRoute('daily-journal', { date: refDateKey }),
           },
           'Open Daily Journal',
           icon('arrow-right', 13),
@@ -1971,7 +2208,11 @@ export function renderDashboardPage(container: HTMLElement): () => void {
       .sort((a, b) => new Date(b.closeTime ?? b.openTime).getTime() - new Date(a.closeTime ?? a.openTime).getTime())
       .slice(0, 6);
 
-    const activeList = uiState.recentTab === 'open' ? openTrades : recentClosed;
+    const effectiveRecentTab: 'recent' | 'open' =
+      !uiState.recentTabExplicit && recentClosed.length === 0 && openTrades.length > 0
+        ? 'open'
+        : uiState.recentTab;
+    const activeList = effectiveRecentTab === 'open' ? openTrades : recentClosed;
 
     const tabs = h(
       'div',
@@ -1980,9 +2221,10 @@ export function renderDashboardPage(container: HTMLElement): () => void {
         'button',
         {
           type: 'button',
-          className: uiState.recentTab === 'recent' ? 'active' : '',
+          className: effectiveRecentTab === 'recent' ? 'active' : '',
           onClick: () => {
             uiState.recentTab = 'recent';
+            uiState.recentTabExplicit = true;
             rerenderLocal();
           },
         },
@@ -1992,9 +2234,10 @@ export function renderDashboardPage(container: HTMLElement): () => void {
         'button',
         {
           type: 'button',
-          className: uiState.recentTab === 'open' ? 'active' : '',
+          className: effectiveRecentTab === 'open' ? 'active' : '',
           onClick: () => {
             uiState.recentTab = 'open';
+            uiState.recentTabExplicit = true;
             rerenderLocal();
           },
         },
@@ -2008,7 +2251,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
         h(
           'div',
           { className: 'tz-empty', style: { padding: '28px 12px' } },
-          h('span', { className: 'text-xs text-muted' }, uiState.recentTab === 'open' ? 'No open positions in active filter.' : 'No recent closed trades.'),
+          h('span', { className: 'text-xs text-muted' }, effectiveRecentTab === 'open' ? 'No open positions in active filter.' : 'No recent closed trades.'),
         ),
       );
     } else {
@@ -2131,27 +2374,49 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     const currency = state.settings.currency;
     const chartHost = h('div', { style: { width: '100%', minHeight: '220px' } });
     const byHour = computeReportBreakdown(closedTrades, 'hourOfDay', state.accounts, state.playbooks);
-    const bestHour = byHour.length > 0 ? [...byHour].sort((a, b) => b.netPnl - a.netPnl)[0] : undefined;
+    const bestHour =
+      byHour.length > 0
+        ? [...byHour].sort((a, b) => (mode === 'r_multiple' ? b.totalR - a.totalR : b.netPnl - a.netPnl))[0]
+        : undefined;
 
-    const points = closedTrades.map((t) => {
+    const points: Array<{
+      x: number;
+      y: number;
+      label: string;
+      color: string;
+      r: number;
+      tooltipLines: string[];
+      __tradeId: string;
+    }> = [];
+    for (const t of closedTrades) {
       const dt = new Date(t.openTime);
-      const et = new Date(dt.getTime() - 5 * 3600 * 1000);
-      const hourDec = et.getUTCHours() + et.getUTCMinutes() / 60;
-      const y = mode === 'r_multiple' ? t.realizedR : mode === 'percentage' ? t.roiPct : t.netPnl;
-      return {
+      if (!Number.isFinite(dt.getTime())) continue;
+      const unitVal = isUnitMode(mode) ? getTradeUnitValue(t, mode) : null;
+      if (isUnitMode(mode) && unitVal === null) continue;
+      const { hour, minute } = getNYHourMinute(dt);
+      const hourDec = hour + minute / 60;
+      const y =
+        mode === 'r_multiple'
+          ? t.realizedR
+          : mode === 'percentage'
+            ? t.roiPct
+            : isUnitMode(mode)
+              ? (unitVal as number)
+              : t.netPnl;
+      points.push({
         x: hourDec,
         y,
         label: `${t.symbol} · ${formatDate(t.openTime, 'short')}`,
-        color: t.netPnl > 0 ? 'var(--profit)' : t.netPnl < 0 ? 'var(--loss)' : '#9ca3af',
+        color: y > 0 ? 'var(--profit)' : y < 0 ? 'var(--loss)' : '#9ca3af',
         r: Math.max(4, Math.min(9, 4 + Math.abs(t.realizedR) * 1.4)),
         tooltipLines: [
-          `Entry: ${String(et.getUTCHours()).padStart(2, '0')}:${String(et.getUTCMinutes()).padStart(2, '0')} ET`,
-          `Result: ${fmtPnl(t.netPnl, mode, currency, { trade: t })} (${formatR(t.realizedR)})`,
+          `Entry: ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')} ET`,
+          `Result: ${fmtPnl(t.netPnl, mode, currency, { trade: t, unitValue: unitVal ?? undefined })} (${formatR(t.realizedR)})`,
           `Click to inspect trade`,
         ],
         __tradeId: t.id,
-      };
-    });
+      });
+    }
 
     const card = h(
       'div',
@@ -2194,7 +2459,9 @@ export function renderDashboardPage(container: HTMLElement): () => void {
               ? formatR(v, 1, true)
               : mode === 'percentage'
                 ? formatPercent(v, 1, true)
-                : formatCurrency(v, currency, { compact: true, signed: true }),
+                : isUnitMode(mode)
+                  ? formatUnitValue(v, mode, true, true)
+                  : formatCurrency(v, currency, { compact: true, signed: true }),
         xLabel: 'Hour (ET)',
         showYZeroLine: true,
         onPointClick: (_pt, idx) => {
@@ -2214,22 +2481,40 @@ export function renderDashboardPage(container: HTMLElement): () => void {
   ): HTMLElement => {
     const chartHost = h('div', { style: { width: '100%', minHeight: '220px' } });
     // Cap plotted visual outlier minutes nicely so intra-day trades remain crisp
-    const points = closedTrades.map((t) => {
+    const points: Array<{
+      x: number;
+      y: number;
+      label: string;
+      color: string;
+      r: number;
+      tooltipLines: string[];
+      __tradeId: string;
+    }> = [];
+    for (const t of closedTrades) {
+      const unitVal = isUnitMode(mode) ? getTradeUnitValue(t, mode) : null;
+      if (isUnitMode(mode) && unitVal === null) continue;
       const mins = Math.max(1, Math.min(480, t.durationMinutes));
-      const y = mode === 'r_multiple' ? t.realizedR : mode === 'percentage' ? t.roiPct : t.netPnl;
-      return {
+      const y =
+        mode === 'r_multiple'
+          ? t.realizedR
+          : mode === 'percentage'
+            ? t.roiPct
+            : isUnitMode(mode)
+              ? (unitVal as number)
+              : t.netPnl;
+      points.push({
         x: mins,
         y,
         label: `${t.symbol} · ${formatDuration(t.durationMinutes)}`,
-        color: t.netPnl > 0 ? 'var(--profit)' : t.netPnl < 0 ? 'var(--loss)' : '#9ca3af',
+        color: y > 0 ? 'var(--profit)' : y < 0 ? 'var(--loss)' : '#9ca3af',
         r: Math.max(4, Math.min(9, 4 + Math.abs(t.realizedR) * 1.4)),
         tooltipLines: [
           `Hold: ${formatDuration(t.durationMinutes)}`,
-          `Result: ${fmtPnl(t.netPnl, mode, currency, { trade: t })} (${formatR(t.realizedR)})`,
+          `Result: ${fmtPnl(t.netPnl, mode, currency, { trade: t, unitValue: unitVal ?? undefined })} (${formatR(t.realizedR)})`,
         ],
         __tradeId: t.id,
-      };
-    });
+      });
+    }
 
     const maxMins = points.reduce((m, p) => Math.max(m, p.x), 60);
     const durXMax = maxMins <= 120 ? 120 : maxMins <= 240 ? 240 : 480;
@@ -2271,7 +2556,9 @@ export function renderDashboardPage(container: HTMLElement): () => void {
               ? formatR(v, 1, true)
               : mode === 'percentage'
                 ? formatPercent(v, 1, true)
-                : formatCurrency(v, currency, { compact: true, signed: true }),
+                : isUnitMode(mode)
+                  ? formatUnitValue(v, mode, true, true)
+                  : formatCurrency(v, currency, { compact: true, signed: true }),
         xLabel: 'Hold Time',
         showYZeroLine: true,
         onPointClick: (_pt, idx) => {
@@ -2288,13 +2575,20 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     metrics: DashboardMetrics,
     mode: DashboardViewMode,
     currency: AppState['settings']['currency'],
+    closedTrades: Trade[],
   ): HTMLElement => {
     const chartHost = h('div', { style: { width: '100%', minHeight: '210px' } });
+    const totalUnits = isUnitMode(mode) ? sumTradesUnitValue(closedTrades, mode).total : undefined;
     const points = daily.map((d) => ({
       label: formatDate(d.date, 'short'),
       value: d.equity,
       tooltipLines: [
-        `Daily: ${fmtMoneyStrict(d.netPnl, mode, currency, false, true, metrics.initialBalance)}`,
+        `Daily: ${fmtPnl(d.netPnl, mode, currency, {
+          initialBalance: metrics.initialBalance,
+          totalR: d.totalR,
+          unitValue: isUnitMode(mode) ? sumTradesUnitValue(d.trades, mode).total : undefined,
+          signed: true,
+        })}`,
         `ROI: ${mode === 'privacy' ? '••••' : metrics.initialBalance > 0 ? formatPercent((d.cumulativePnl / metrics.initialBalance) * 100, 2, true) : '0.00%'}`,
       ],
     }));
@@ -2304,7 +2598,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
         ? 'Balance ••••'
         : mode === 'dollars'
           ? `Start ${formatCurrency(metrics.initialBalance, currency, { compact: true })} → Current ${formatCurrency(metrics.currentBalance, currency, { compact: true })}`
-          : `Net ${fmtPnl(metrics.netPnl, mode, currency, { initialBalance: metrics.initialBalance, totalR: metrics.totalR, compact: true, signed: true })}`;
+          : `Net ${fmtPnl(metrics.netPnl, mode, currency, { initialBalance: metrics.initialBalance, totalR: metrics.totalR, unitValue: totalUnits, compact: true, signed: true })}`;
 
     const card = h(
       'div',
@@ -2348,15 +2642,24 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     currency: AppState['settings']['currency'],
   ): HTMLElement => {
     const chartHost = h('div', { style: { width: '100%', minHeight: '210px' } });
+    let eodMaxDD = 0;
+    for (const d of daily) {
+      if (d.drawdown > eodMaxDD) eodMaxDD = d.drawdown;
+    }
+    const lastDay = daily[daily.length - 1];
+    const eodCurrentDD = lastDay ? lastDay.drawdown : 0;
+    const eodCurrentDDPct = lastDay ? lastDay.drawdownPct : 0;
+
     const points = daily.map((d) => ({
       label: formatDate(d.date, 'short'),
       value: -d.drawdown,
       tooltipLines: [
-        `Drawdown: ${mode === 'privacy' ? '••••' : `-${d.drawdownPct.toFixed(2)}%`}`,
+        `EOD Drawdown: ${mode === 'privacy' ? '••••' : `-${d.drawdownPct.toFixed(2)}%`}`,
         `Equity: ${mode === 'privacy' ? '••••' : formatCurrency(d.equity, currency, { compact: false, signed: false })}`,
       ],
     }));
 
+    const ddMode = mode === 'privacy' ? 'privacy' : mode === 'percentage' ? 'percentage' : 'dollars';
     const card = h(
       'div',
       { className: 'tz-card' },
@@ -2366,13 +2669,13 @@ export function renderDashboardPage(container: HTMLElement): () => void {
         h(
           'div',
           { className: 'flex-col min-w-0' },
-          h('div', { className: 'tz-card-title' }, 'Drawdown Curve'),
+          h('div', { className: 'tz-card-title' }, 'Drawdown Curve (EOD)'),
           h(
             'div',
             { className: 'tz-card-subtitle num' },
             mode === 'privacy'
-              ? 'Current DD: ••••'
-              : `Current DD: ${fmtMoneyStrict(-metrics.currentDrawdown, mode, currency, true, metrics.currentDrawdown > 0, metrics.initialBalance)} (${metrics.currentDrawdownPct.toFixed(1)}%)`,
+              ? 'Current EOD DD: ••••'
+              : `Current EOD DD: ${fmtMoneyStrict(-eodCurrentDD, ddMode, currency, true, eodCurrentDD > 0, metrics.initialBalance)} (${eodCurrentDDPct.toFixed(1)}%)`,
           ),
         ),
         h(
@@ -2380,7 +2683,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
           { className: 'tz-badge tz-badge-loss' },
           mode === 'privacy'
             ? '••••'
-            : `Max ${metrics.maxDrawdown > 0 ? fmtMoneyStrict(-metrics.maxDrawdown, mode, currency, true, true, metrics.initialBalance) : fmtMoneyStrict(0, mode, currency, true, false, metrics.initialBalance)}`,
+            : `Max EOD ${eodMaxDD > 0 ? fmtMoneyStrict(-eodMaxDD, ddMode, currency, true, true, metrics.initialBalance) : fmtMoneyStrict(0, ddMode, currency, true, false, metrics.initialBalance)}`,
         ),
       ),
       h('div', { className: 'tz-card-body' }, chartHost),
@@ -2394,8 +2697,8 @@ export function renderDashboardPage(container: HTMLElement): () => void {
         strokeColor: 'var(--loss)',
         fillColor: 'rgba(239, 68, 68, 0.18)',
         yMax: 0,
-        valueFormatter: (v) => fmtMoneyStrict(v, mode, currency, false, v < 0, metrics.initialBalance),
-        yTickFormatter: (v) => fmtMoneyStrict(v, mode, currency, true, v < 0, metrics.initialBalance),
+        valueFormatter: (v) => fmtMoneyStrict(v, ddMode, currency, false, v < 0, metrics.initialBalance),
+        yTickFormatter: (v) => fmtMoneyStrict(v, ddMode, currency, true, v < 0, metrics.initialBalance),
       }),
     );
     return card;
@@ -2413,6 +2716,30 @@ export function renderDashboardPage(container: HTMLElement): () => void {
         gap: '12px',
       },
     });
+
+    if (state.propAccounts.length === 0) {
+      body.style.display = 'block';
+      body.appendChild(
+        h(
+          'div',
+          { className: 'tz-empty', style: { padding: '28px 16px' } },
+          h('div', { className: 'tz-empty-icon' }, icon('shield-check', 20)),
+          h('div', { className: 'tz-empty-title', style: { fontSize: '0.9rem' } }, 'No prop firm challenges yet'),
+          h('div', { className: 'tz-empty-desc', style: { fontSize: '12px' } }, 'Track profit targets, daily loss limits, and trailing drawdowns in one place.'),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'tz-btn tz-btn-secondary tz-btn-sm',
+              style: { marginTop: '6px' },
+              onClick: () => setRoute('prop-firm'),
+            },
+            icon('plus', 13),
+            'Add Challenge',
+          ),
+        ),
+      );
+    }
 
     for (const p of state.propAccounts) {
       const targetPct = p.profitTarget > 0 ? Math.max(0, Math.min(100, (p.currentProfit / p.profitTarget) * 100)) : 100;
@@ -2539,7 +2866,9 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     const currency = state.settings.currency;
     const initialBalance = getActiveAccountInitialBalance();
     const host = h('div', { style: { width: '100%', minHeight: '185px' } });
-    const rows = computeReportBreakdown(closedTrades, uiState.reportDimension, state.accounts, state.playbooks).slice(0, 6);
+    const rows = [...computeReportBreakdown(closedTrades, uiState.reportDimension, state.accounts, state.playbooks)]
+      .sort((a, b) => (mode === 'r_multiple' ? b.totalR - a.totalR : b.netPnl - a.netPnl))
+      .slice(0, 6);
 
     const items = rows.map((r) => ({
       label: r.label,
@@ -2583,14 +2912,22 @@ export function renderDashboardPage(container: HTMLElement): () => void {
       h(
         'div',
         { className: 'tz-card-footer flex items-center justify-between' },
-        h('span', { className: 'text-2xs text-muted' }, `Top ${rows.length} by Net P&L`),
+        h('span', { className: 'text-2xs text-muted' }, `Top ${rows.length} by ${mode === 'r_multiple' ? 'Total R' : 'Net P&L'}`),
         h(
           'button',
           {
             type: 'button',
             className: 'tz-btn tz-btn-ghost tz-btn-sm text-brand',
             style: { height: '24px', padding: '0 6px' },
-            onClick: () => setRoute('reports'),
+            onClick: () =>
+              setRoute(
+                'reports',
+                uiState.reportDimension === 'playbook'
+                  ? { reportTab: 'playbooks' }
+                  : uiState.reportDimension === 'symbol'
+                    ? { reportTab: 'symbol' }
+                    : { reportTab: 'session' },
+              ),
           },
           'Open Full Reports',
           icon('arrow-right', 13),
@@ -2607,12 +2944,22 @@ export function renderDashboardPage(container: HTMLElement): () => void {
             ? '••••'
             : mode === 'r_multiple'
               ? formatR(v, 2, true)
-              : mode === 'dollars'
-                ? formatCurrency(v, currency, { compact: true, signed: true })
-                : formatDisplayMetric(v, mode, { initialBalance, compact: true, signed: true }),
-        onItemClick: () => {
-          if (uiState.reportDimension === 'playbook') setRoute('playbooks');
-          else setRoute('reports');
+              : mode === 'percentage'
+                ? formatPercent(initialBalance > 0 ? (v / initialBalance) * 100 : 0, 2, true)
+                : formatCurrency(v, currency, { compact: true, signed: true }),
+        onItemClick: (_item, idx) => {
+          const row = rows[idx];
+          if (uiState.reportDimension === 'playbook') {
+            if (row && row.key && row.key !== 'none') {
+              setRoute('playbook-detail', { playbookId: row.key });
+            } else {
+              setRoute('playbooks');
+            }
+          } else if (uiState.reportDimension === 'symbol') {
+            setRoute('reports', { reportTab: 'symbol' });
+          } else {
+            setRoute('reports', { reportTab: 'session' });
+          }
         },
       }),
     );
@@ -2641,13 +2988,62 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     filteredTrades: Trade[],
     mode: DashboardViewMode,
     currency: AppState['settings']['currency'],
+    initialBalance: number,
   ): HTMLElement => {
     const host = h('div', { style: { width: '100%', overflowX: 'auto' } });
     const cells = buildYearlyCalendar(filteredTrades, uiState.yearlyYear);
     const activeCells = cells.filter((c) => c.tradeCount > 0);
-    const yearPnl = activeCells.reduce((s, c) => s + c.netPnl, 0);
-    const greenDays = activeCells.filter((c) => c.netPnl > 0).length;
-    const redDays = activeCells.filter((c) => c.netPnl < 0).length;
+    const yearPrefix = `${uiState.yearlyYear}-`;
+    const byDateMetric = new Map<string, { totalR: number; unitTotal: number }>();
+    let yearR = 0;
+    let yearUnits = 0;
+    for (const t of filteredTrades) {
+      const dk = toDateKey(t.closeTime || t.openTime);
+      if (!dk || !dk.startsWith(yearPrefix)) continue;
+      const entry = byDateMetric.get(dk) ?? { totalR: 0, unitTotal: 0 };
+      const rVal = Number.isFinite(t.realizedR) ? t.realizedR : 0;
+      entry.totalR += rVal;
+      yearR += rVal;
+      if (isUnitMode(mode)) {
+        const uv = getTradeUnitValue(t, mode);
+        if (uv !== null) {
+          entry.unitTotal += uv;
+          yearUnits += uv;
+        }
+      }
+      byDateMetric.set(dk, entry);
+    }
+
+    const mappedCells = cells.map((c) => {
+      const m = byDateMetric.get(c.date);
+      const val =
+        mode === 'r_multiple'
+          ? (m?.totalR ?? 0)
+          : isUnitMode(mode)
+            ? (m?.unitTotal ?? 0)
+            : c.netPnl;
+      return { date: c.date, pnl: val, trades: c.tradeCount };
+    });
+    const activeMapped = mappedCells.filter((c) => c.trades > 0);
+    const yearMetric =
+      mode === 'r_multiple'
+        ? yearR
+        : isUnitMode(mode)
+          ? yearUnits
+          : activeCells.reduce((s, c) => s + c.netPnl, 0);
+    const greenDays = activeMapped.filter((c) => c.pnl > 0).length;
+    const redDays = activeMapped.filter((c) => c.pnl < 0).length;
+
+    const fmtYearVal = (v: number): string => {
+      if (mode === 'privacy') return '••••';
+      if (mode === 'r_multiple') return formatR(v, 2, true);
+      if (isUnitMode(mode)) return formatUnitValue(v, mode, true, true);
+      if (mode === 'percentage') {
+        const base = initialBalance > 0 ? initialBalance : 100000;
+        return formatPercent((v / base) * 100, 2, true);
+      }
+      return formatCurrency(v, currency, { compact: true, signed: true });
+    };
 
     const card = h(
       'div',
@@ -2696,8 +3092,8 @@ export function renderDashboardPage(container: HTMLElement): () => void {
           { className: 'flex items-center gap-2 flex-wrap' },
           h(
             'span',
-            { className: clsx('tz-badge', yearPnl >= 0 ? 'tz-badge-win' : 'tz-badge-loss') },
-            fmtMoneyStrict(yearPnl, mode, currency, true, true),
+            { className: clsx('tz-badge', mode === 'privacy' ? 'tz-badge-neutral' : yearMetric >= 0 ? 'tz-badge-win' : 'tz-badge-loss') },
+            fmtYearVal(yearMetric),
           ),
           h('span', { className: 'tz-badge tz-badge-neutral num' }, `${greenDays}W · ${redDays}L days`),
         ),
@@ -2708,13 +3104,13 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     trackChart(
       renderYearlyHeatmap(
         host,
-        cells.map((c) => ({ date: c.date, pnl: c.netPnl, trades: c.tradeCount })),
+        mappedCells,
         uiState.yearlyYear,
         {
           cellSize: 12,
           gap: 3,
           showLegend: true,
-          valueFormatter: (v) => fmtMoneyStrict(v, mode, currency, true, true),
+          valueFormatter: fmtYearVal,
           onDayClick: (d) => setRoute('daily-journal', { date: d.date }),
         },
       ),
@@ -2736,16 +3132,21 @@ export function renderDashboardPage(container: HTMLElement): () => void {
     const closedTrades = filteredWithOpen.filter((t) => t.status !== 'Open');
     const metrics = computeDashboardMetrics(filteredWithOpen, initialBalance);
     const daily = groupByDate(closedTrades, initialBalance);
+    const refDateKey = getReferenceDateKey(state.trades);
 
+    const safeTemplates = Array.isArray(state.dashboardTemplates)
+      ? state.dashboardTemplates.filter((t): t is DashboardTemplate => Boolean(t && typeof t === 'object' && !Array.isArray(t)))
+      : [];
     const activeTemplate = getActiveTemplate(state);
-    const kpiWidgets = activeTemplate.widgets
+    const activeTemplateWidgets = sanitizeWidgetList(activeTemplate?.widgets);
+    const kpiWidgets = activeTemplateWidgets
       .filter((w) => w.section === 'kpi' && w.visible)
       .sort((a, b) => a.order - b.order);
-    const mainWidgets = activeTemplate.widgets
+    const mainWidgets = activeTemplateWidgets
       .filter((w) => w.section === 'main' && w.visible)
       .sort((a, b) => a.order - b.order);
 
-    const dateRangeLabel = getDateRangeLabel(state, closedTrades);
+    const dateRangeLabel = getDateRangeLabel(state, closedTrades, refDateKey);
     const activeAcctNames =
       state.filters.accountIds.length === 0
         ? `All ${state.accounts.filter((a) => !a.archived).length} Accounts`
@@ -2772,7 +3173,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
         },
       },
       icon('layout-grid', 14),
-      h('span', { className: 'font-semibold' }, activeTemplate.name),
+      h('span', { className: 'font-semibold' }, typeof activeTemplate.name === 'string' ? activeTemplate.name : 'Untitled Template'),
       icon('chevron-down', 14),
     );
     templateDropdownWrap.appendChild(templateBtn);
@@ -2782,8 +3183,10 @@ export function renderDashboardPage(container: HTMLElement): () => void {
         'div',
         { className: 'tz-dropdown-menu', style: { minWidth: '250px' }, onClick: (e: Event) => e.stopPropagation() },
         h('div', { className: 'tz-dropdown-label' }, 'Dashboard Templates'),
-        ...state.dashboardTemplates.map((tpl) =>
-          h(
+        ...safeTemplates.map((tpl) => {
+          const tplName = typeof tpl.name === 'string' && tpl.name.trim() ? tpl.name : 'Untitled Template';
+          const visibleCount = sanitizeWidgetList(tpl.widgets).filter((w) => w.visible).length;
+          return h(
             'button',
             {
               type: 'button',
@@ -2800,12 +3203,12 @@ export function renderDashboardPage(container: HTMLElement): () => void {
             h(
               'div',
               { className: 'flex-col min-w-0' },
-              h('span', { className: 'font-semibold text-sm truncate' }, tpl.name),
-              h('span', { className: 'text-2xs text-muted truncate' }, `${tpl.widgets.filter((w) => w.visible).length} widgets active`),
+              h('span', { className: 'font-semibold text-sm truncate' }, tplName),
+              h('span', { className: 'text-2xs text-muted truncate' }, `${visibleCount} widgets active`),
             ),
             tpl.id === state.activeTemplateId ? icon('check', 14, 'text-brand') : null,
-          ),
-        ),
+          );
+        }),
         h('div', { className: 'tz-dropdown-divider' }),
         h(
           'button',
@@ -2832,16 +3235,23 @@ export function renderDashboardPage(container: HTMLElement): () => void {
       );
       templateDropdownWrap.appendChild(menu);
 
+      let cancelled = false;
       const onDocClick = () => {
         if (uiState.templateMenuOpen) {
           uiState.templateMenuOpen = false;
           rerenderLocal();
         }
       };
-      setTimeout(() => {
-        document.addEventListener('click', onDocClick);
+      const timerId = window.setTimeout(() => {
+        if (!cancelled && !disposed) {
+          document.addEventListener('click', onDocClick);
+        }
       }, 0);
-      docListeners.push(() => document.removeEventListener('click', onDocClick));
+      docListeners.push(() => {
+        cancelled = true;
+        window.clearTimeout(timerId);
+        document.removeEventListener('click', onDocClick);
+      });
     }
 
     const headerRow = h(
@@ -2866,7 +3276,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
         h(
           'p',
           { className: 'page-subtitle', style: { fontSize: '12px', marginTop: '1px' } },
-          `${activeAcctNames} · Last updated ${toDateKey(state.lastUpdatedAt) || TODAY_KEY}`,
+          `${activeAcctNames} · Last updated ${toDateKey(state.lastUpdatedAt) || refDateKey}`,
         ),
       ),
       h(
@@ -2951,7 +3361,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
               {
                 type: 'button',
                 className: 'tz-btn tz-btn-danger tz-btn-sm',
-                disabled: state.dashboardTemplates.length <= 1,
+                disabled: safeTemplates.length <= 1,
                 onClick: () => deleteCurrentTemplate(),
               },
               icon('trash-2', 13),
@@ -2989,7 +3399,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
               },
               ...WIDGET_CATALOG.filter((m) => m.section === section).map((meta) => {
                 const active = Boolean(
-                  uiState.draftTemplate?.widgets.find((w) => w.type === meta.type && w.visible),
+                  uiState.draftTemplate?.widgets.some((w) => w.type === meta.type && w.visible),
                 );
                 return h(
                   'label',
@@ -3118,7 +3528,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
 
       const primaryGrid = h('div', { className: primaryGridClass });
       primaryKpis.forEach((w, idx) => {
-        const card = buildKpiCard(w, metrics, mode, currency, false);
+        const card = buildKpiCard(w, metrics, mode, currency, false, closedTrades);
         primaryGrid.appendChild(wrapWithEditChrome(card, w, idx, kpiWidgets.length));
       });
       pageEl.appendChild(primaryGrid);
@@ -3134,7 +3544,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
                 : 'dashboard-kpi-grid';
         const secGrid = h('div', { className: secCols });
         secondaryKpis.forEach((w, idx) => {
-          const card = buildKpiCard(w, metrics, mode, currency, true);
+          const card = buildKpiCard(w, metrics, mode, currency, true, closedTrades);
           secGrid.appendChild(wrapWithEditChrome(card, w, 5 + idx, kpiWidgets.length));
         });
         pageEl.appendChild(secGrid);
@@ -3153,16 +3563,16 @@ export function renderDashboardPage(container: HTMLElement): () => void {
             card = buildZellaScoreWidget(metrics);
             break;
           case 'cumulative_pnl':
-            card = buildCumulativePnlWidget(daily, metrics, mode, currency);
+            card = buildCumulativePnlWidget(daily, metrics, mode, currency, closedTrades);
             break;
           case 'daily_net_pnl':
-            card = buildDailyNetPnlWidget(daily, metrics, mode, currency);
+            card = buildDailyNetPnlWidget(daily, metrics, mode, currency, closedTrades);
             break;
           case 'calendar':
-            card = buildCalendarWidget(closedTrades, state, mode);
+            card = buildCalendarWidget(closedTrades, state, mode, refDateKey);
             break;
           case 'progress_tracker':
-            card = buildProgressTrackerWidget(state);
+            card = buildProgressTrackerWidget(state, refDateKey, initialBalance);
             break;
           case 'recent_trades':
             card = buildRecentTradesWidget(filteredWithOpen, mode, currency);
@@ -3174,7 +3584,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
             card = buildDurationPerformanceWidget(closedTrades, metrics, mode, currency);
             break;
           case 'account_balance':
-            card = buildAccountBalanceWidget(daily, metrics, mode, currency);
+            card = buildAccountBalanceWidget(daily, metrics, mode, currency, closedTrades);
             break;
           case 'drawdown_curve':
             card = buildDrawdownCurveWidget(daily, metrics, mode, currency);
@@ -3186,7 +3596,7 @@ export function renderDashboardPage(container: HTMLElement): () => void {
             card = buildReportSnapshotWidget(closedTrades, state, mode);
             break;
           case 'yearly_heatmap':
-            card = buildYearlyHeatmapWidget(closedTrades, mode, currency);
+            card = buildYearlyHeatmapWidget(closedTrades, mode, currency, initialBalance);
             break;
           default:
             card = h('div', { className: 'tz-card tz-card-padded' }, h('span', { className: 'text-muted text-sm' }, w.title));
@@ -3208,6 +3618,10 @@ export function renderDashboardPage(container: HTMLElement): () => void {
 
   return () => {
     disposed = true;
+    uiState.editMode = false;
+    uiState.draftTemplate = null;
+    uiState.templateMenuOpen = false;
+    uiState.recentTabExplicit = false;
     cleanupCurrent();
   };
 }
